@@ -18,7 +18,7 @@ from google_recurring import RECURRING_STATE_KEY
 from google_watch import ensure_watch_active
 from health_checks import run_connectivity_checks
 from jobs import run_auto_clean_job, run_day_before_reminder_job, run_qa_notification_job
-from notion_schedule_requests import ScheduleBatch, apply_notion_schedule_requests, finish_notion_schedule_requests
+from notion_schedule_requests import ScheduleBatch, apply_notion_schedule_requests
 from state import JobStateWriteError, StateStore
 from sync_lock_do import SyncCoordinator
 from sync_lock_release import (
@@ -539,8 +539,8 @@ class Default(WorkerEntrypoint):
                 apply_options = {}
                 if recurring_state is not None:
                     apply_options["recurring_selection"] = set(google_result["recurring_selected_ids"])
-                if notion_schedule is not None and notion_schedule.confirmed_singles:
-                    apply_options["confirmed_singles"] = notion_schedule.confirmed_singles
+                if notion_schedule is not None and notion_schedule.confirmed_events:
+                    apply_options["confirmed_events"] = notion_schedule.confirmed_events
                 apply_result = await selected_applier(
                     run_env,
                     state,
@@ -579,8 +579,6 @@ class Default(WorkerEntrypoint):
             )
             schedule_detail = {}
             if notion_schedule is not None:
-                if ok and apply_result.get("pending_events") == 0 and discord_result.get("pending_changes") == 0:
-                    await finish_notion_schedule_requests(run_env, notion_schedule, check_owner)
                 schedule_detail["notion_schedule"] = notion_schedule.detail()
                 ok = ok and not notion_schedule.errors
             # 成功時に最終同期時刻を保存

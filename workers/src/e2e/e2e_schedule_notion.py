@@ -1,32 +1,18 @@
 """日程変更E2Eの実Notion資源を、run所有ページの配下に隔離する。"""
 
-import asyncio
-import json
 import re
 from collections.abc import Awaitable, Callable
 
 from e2e.e2e_notion_probe import (
-    _EVENT_SCHEMA, _NOTION_API_BASE, _RATE_LIMIT_MAX_ATTEMPTS, _RATE_LIMIT_MAX_DELAY_SECONDS,
-    _canonical_id, _env_text, _notion_request, _page_database_id, _property_text,
-    _retry_after_seconds, _run_marker, _schema_matches, _title, fetch,
+    _EVENT_SCHEMA, _canonical_id, _env_text, _notion_request,
+    _page_database_id, _property_text, _run_marker, _schema_matches, _title,
 )
 from google_schedule_update import ScheduleValueError, requested_schedule
-from notion_schedule_store import (
-    CONFLICT, DONE, FAILED, IN_PROGRESS, PENDING, REQUEST_DATE, REQUEST_STATUS, NotionScheduleError,
-    schedule_request_date, schedule_request_status,
-)
+from notion_schedule_store import NotionScheduleError, schedule_confirmed_date
 
 
 _TITLE = "イベント名"
-_SCHEMA_VERSION = "2026-03-11"
-_STATUS_GROUPS = {
-    "未申請": "To-do",
-    PENDING: "To-do",
-    IN_PROGRESS: "In progress",
-    DONE: "Complete",
-    CONFLICT: "Complete",
-    FAILED: "Complete",
-}
+_DEFAULT_DATE_PROPERTY = "日時"
 
 
 def _root_database(env, run_id: str) -> tuple[str, str]:
@@ -51,40 +37,6 @@ async def _read_or_write(env, method: str, path: str, error: str, payload: dict 
     if not (200 <= status < 300) or not isinstance(body, dict):
         raise RuntimeError(error)
     return body
-
-
-async def _create_database(env, payload: dict) -> dict:
-    """子DBの作成時だけ、Statusの選択肢を指定できる現行APIを使う。"""
-    token = _env_text(env, "NOTION_TOKEN")
-    if not token:
-        raise RuntimeError("schedule_notion_token_missing")
-    options = {
-        "method": "POST",
-        "headers": {
-            "Authorization": f"Bearer {token}",
-            "Notion-Version": _SCHEMA_VERSION,
-            "Content-Type": "application/json",
-        },
-        "body": json.dumps(payload, ensure_ascii=False),
-    }
-    for index in range(_RATE_LIMIT_MAX_ATTEMPTS):
-        try:
-            response = await fetch(f"{_NOTION_API_BASE}/databases", options)
-            status = int(response.status)
-            if 200 <= status < 300:
-                body = json.loads(await response.text())
-                if isinstance(body, dict):
-                    return body
-                break
-            if status != 429 or index == _RATE_LIMIT_MAX_ATTEMPTS - 1:
-                break
-            delay = _retry_after_seconds(response)
-            if delay is None or delay > _RATE_LIMIT_MAX_DELAY_SECONDS:
-                break
-        except Exception:
-            raise RuntimeError("schedule_notion_schema_create_failed") from None
-        await asyncio.sleep(delay)
-    raise RuntimeError("schedule_notion_schema_create_failed")
 
 
 def _page_in_database(page: dict, database_id: str) -> bool:
@@ -122,42 +74,26 @@ def _database_owned(database: dict, anchor_id: str) -> bool:
             and _canonical_id(parent.get("page_id")) == anchor_id)
 
 
-async def _prepare_database(env, anchor_id: str, title: str, *, internal: bool) -> str:
+async def _prepare_database(env, anchor_id: str, title: str) -> str:
     schema = dict(_EVENT_SCHEMA)
-    if internal:
-        schema.update({REQUEST_DATE: "date", REQUEST_STATUS: "status"})
-    properties: dict[str, dict] = {name: {kind: {}} for name, kind in schema.items()}
-    if internal:
-        # 自動で既定値が付く場合も、新しいページを未申請として扱う。
-        properties[REQUEST_STATUS] = {"status": {"options": [
-            {"name": name, "group": group} for name, group in _STATUS_GROUPS.items()
-        ]}}
-    created = await _create_database(env, {
+    date_property = _env_text(env, "NOTION_PROP_DATE") or _DEFAULT_DATE_PROPERTY
+    schema[date_property] = schema.pop(_DEFAULT_DATE_PROPERTY)
+    created = await _read_or_write(env, "POST", "/databases", "schedule_notion_schema_create_failed", {
         "parent": {"type": "page_id", "page_id": anchor_id},
         "title": _title(title)["title"],
-        "initial_data_source": {"properties": properties},
+        "properties": {name: {kind: {}} for name, kind in schema.items()},
     })
     if not _database_owned(created, anchor_id):
         raise RuntimeError("schedule_notion_database_owner_mismatch")
     database_id = _canonical_id(created["id"])
-    # 実際の同期が使う旧版APIで列構成とクエリ互換性を確認する。
     database = await _read_or_write(
         env, "GET", f"/databases/{database_id}", "schedule_notion_legacy_schema_read_failed",
     )
     if (_canonical_id(database.get("id")) != database_id or not _database_owned(database, anchor_id)
             or not _schema_matches(database, schema)):
         raise RuntimeError("schedule_notion_legacy_schema_mismatch")
-    query: dict = {"page_size": 1}
-    if internal:
-        status = database["properties"][REQUEST_STATUS].get("status")
-        if not isinstance(status, dict) or not isinstance(status.get("options"), list):
-            raise RuntimeError("schedule_notion_status_options_mismatch")
-        option_names = {item.get("name") for item in status["options"] if isinstance(item, dict)}
-        if not _STATUS_GROUPS.keys() <= option_names or status.get("default_option") in (PENDING, IN_PROGRESS):
-            raise RuntimeError("schedule_notion_status_options_mismatch")
-        query["filter"] = {"property": REQUEST_STATUS, "status": {"equals": PENDING}}
     result = await _read_or_write(
-        env, "POST", f"/databases/{database_id}/query", "schedule_notion_legacy_query_failed", query,
+        env, "POST", f"/databases/{database_id}/query", "schedule_notion_legacy_query_failed", {"page_size": 1},
     )
     if result.get("results") != [] or result.get("has_more") is not False:
         raise RuntimeError("schedule_notion_database_not_empty")
@@ -180,14 +116,14 @@ async def prepare_notion(env, run_id: str, save_anchor: Callable[[str], Awaitabl
         await save_anchor(anchor_id)
     except Exception:
         raise RuntimeError("schedule_notion_anchor_record_failed") from None
-    internal_db = await _prepare_database(env, anchor_id, f"{title} 内部", internal=True)
-    public_db = await _prepare_database(env, anchor_id, f"{title} 外部公開", internal=False)
+    internal_db = await _prepare_database(env, anchor_id, f"{title} 内部")
+    public_db = await _prepare_database(env, anchor_id, f"{title} 外部公開")
     if internal_db == public_db or root_database in (internal_db, public_db):
         raise RuntimeError("schedule_notion_database_id_collision")
     return internal_db, public_db
 
 
-async def read_notion_page(env, page_id: str) -> dict | None:
+async def _read_notion_page(env, page_id: str) -> dict | None:
     page_id = _canonical_id(page_id)
     if not page_id:
         raise RuntimeError("schedule_notion_page_id_invalid")
@@ -202,7 +138,7 @@ async def read_notion_page(env, page_id: str) -> dict | None:
 
 async def cleanup_notion(env, run_id: str, anchor_id: str | None) -> None:
     root_database, title = _root_database(env, run_id)
-    page = await read_notion_page(env, anchor_id) if anchor_id is not None else None
+    page = await _read_notion_page(env, anchor_id) if anchor_id is not None else None
     if page is None:
         # 作成応答を失った場合も、親DB内の完全一致する名前で探す。
         page = await _find_anchor(env, root_database, title)
@@ -223,31 +159,32 @@ async def cleanup_notion(env, run_id: str, anchor_id: str | None) -> None:
         raise RuntimeError("schedule_notion_anchor_archive_unconfirmed")
 
 
-async def submit_notion_request(env, internal_db: str, page_id: str, start: str, end: str | None) -> None:
-    """既存ステージングDBには書かず、今回の内部DB内のページだけに申請を登録する。"""
+async def edit_notion_schedule(env, internal_db: str, page_id: str, start: str, end: str | None) -> None:
+    """今回の内部DBに属する予定の日時だけを編集する。"""
     target_db = _fixture_database(env, internal_db)
     page_id = _canonical_id(page_id)
-    existing = await read_notion_page(env, page_id)
+    existing = await _read_notion_page(env, page_id)
     if (existing is None or not _page_in_database(existing, target_db)
             or existing.get("archived") or existing.get("in_trash")):
-        raise RuntimeError("schedule_notion_request_scope_invalid")
+        raise RuntimeError("schedule_notion_edit_scope_invalid")
+    date_property = _env_text(env, "NOTION_PROP_DATE") or _DEFAULT_DATE_PROPERTY
     date = {"start": start, "end": end}
     try:
-        desired = requested_schedule(date)
+        desired = requested_schedule(date, end_exclusive=True)
     except ScheduleValueError:
-        raise RuntimeError("schedule_notion_request_date_invalid") from None
+        raise RuntimeError("schedule_notion_edit_date_invalid") from None
     updated = await _read_or_write(
-        env, "PATCH", f"/pages/{page_id}", "schedule_notion_request_write_failed",
-        {"properties": {REQUEST_DATE: {"date": date}, REQUEST_STATUS: {"status": {"name": PENDING}}}},
+        env, "PATCH", f"/pages/{page_id}", "schedule_notion_edit_write_failed",
+        {"properties": {date_property: {"date": date}}},
     )
     try:
         confirmed = (updated.get("object") == "page" and _canonical_id(updated.get("id")) == page_id
-                     and _page_in_database(updated, target_db) and schedule_request_status(updated) == PENDING
-                     and requested_schedule(schedule_request_date(updated)) == desired)
+                     and _page_in_database(updated, target_db)
+                     and requested_schedule(schedule_confirmed_date(env, updated), end_exclusive=True) == desired)
     except (NotionScheduleError, ScheduleValueError):
         confirmed = False
     if not confirmed:
-        raise RuntimeError("schedule_notion_request_write_unconfirmed")
+        raise RuntimeError("schedule_notion_edit_write_unconfirmed")
 
 
 async def public_event_ids(env, external_db: str) -> set[str]:

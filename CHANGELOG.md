@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.0...v0.8.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **notion:** 既存の日時を直接編集して同期する ([d8f7d79](https://github.com/ichipiro/IE_Event_Bot/commit/d8f7d7966ee0e71225e95320050e78060315852a))
+* **notion:** 既存の日時を直接編集して同期する ([446d14e](https://github.com/ichipiro/IE_Event_Bot/commit/446d14e9cbbc048568586bde90c27b4efa9ea613))
+
 ## [0.8.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.7.2...v0.8.0) (2026-11-30)
 
 

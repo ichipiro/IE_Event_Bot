@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.1...v0.8.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **sync:** Notion予定の取消の再試行を修正する ([ed2bfd8](https://github.com/ichipiro/IE_Event_Bot/commit/ed2bfd811801772b033bda96c65204b330d01ae1))
+* **sync:** ゴミ箱移動済みのNotion予定の取消を完了する ([4f7c251](https://github.com/ichipiro/IE_Event_Bot/commit/4f7c2519c5f49a66589e6967e27c073349f72232))
+
 ## [0.8.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.0...v0.8.1) (2026-11-30)
 
 

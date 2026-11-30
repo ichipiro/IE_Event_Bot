@@ -28,7 +28,7 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 
 名前に「定例会」を含むイベントは、Discord と Google カレンダーのどちらが同期元でも外部向けデータベースへの登録・更新から除外する。同期対象になった定例会に対応する公開ページがあればアーカイブする。変更のない予定まで調べる一括処理は行わない。
 
-日程変更の受付を有効にする場合、内部向け DB に「変更後の日時」（`date`）と「反映状態」（`status`）を追加する。反映状態は `反映待ち`、`反映中`、`反映済み`、`競合`、`失敗` を使う。「日時」は Google から反映した確定値として使う。Worker は内部ページと同期済みの単発予定、または選出中の繰り返し予定の対応を保存済みの対応表で照合する。
+日程変更の入力には、内部向け DB の既存の「日時」（`date`）を使う。Worker は内部ページと同期済みの単発予定、または選出中の繰り返し予定の対応を保存済みの対応表で照合する。
 
 プロパティ名は `NOTION_PROP_*` 環境変数で上書きできる。スキーマ変更時は、作成、更新、検索、削除の全経路で同じプロパティ名を使うことを確認する。
 
@@ -46,7 +46,9 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 | --- | --- | --- |
 | `sync:updated_min` | RFC3339 文字列 | Google 差分取得カーソル |
 | `sync:google_recurring` | Calendar ID とシリーズごとの選出状態 | 選出中の回・確定済みの日程・開催最終日の翌日の開始時刻（日本時間、終日予定は0時） |
-| `sync:notion_schedule_request:<page_id>` | Calendar ID、予定 ID、シリーズ ID（単発は `null`）、受付時の日程、希望日程 | `反映中` の申請を再開するための記録 |
+| `sync:notion_schedule_baseline:<page_id>` | Calendar ID、予定 ID、正規化した日時 | 逆同期と競合判定に使う、当該行の同期基準 |
+| `sync:notion_schedule_notice:<page_id>` | Calendar ID、単発予定 ID、Google が確認した日時 | Discord への反映時に、変更通知を既存の通知キューへ引き継ぐための記録 |
+| `sync:notion_schedule_scan` | 内部 DB ID、Calendar ID、Notion の取得カーソル | 最近の編集に加えて古い行も作成順に巡回するための位置 |
 | `sync:last_epoch` | Epoch 秒 | Durable Object がない場合の最終同期時刻 |
 | `map:gcal_discord` | JSON 対応表 | Google と Discord の ID 対応 |
 | `map:gcal_notion` | JSON 対応表 | Google と Notion 内部・外部ページの対応 |
@@ -69,7 +71,7 @@ Google予定のprivate属性 `ie_discord_content_hash` は、最後にDiscordへ
 
 繰り返し予定の選出状態は、適用できなかった回を `sync:google_apply_queue` に保存した後に更新する。開催後に残る旧回の履歴や、切替前に登録済みの将来回は自動で一括削除しない。
 
-Notion の申請は通常の同期ロック内で処理する。希望日程の書込み前に、確定済みの日程と変更対象を記録して `反映中` にする。Google の現在の日程と受付時の日程を比較し、GET で取得した ETag による条件付き更新を使う。Google がすでに希望日程になっている場合は Google への書込みを省く。通常同期が成功し、Notion の確定日時が希望日程に一致した場合に `反映済み` にする。
+Notion の日程変更は通常の同期ロック内で処理する。最近編集された行から確認し、作成順の巡回で古い行も確認する。前回の日時と Notion の現在値が異なる場合は、Google の現在値を確認し、日時が変わっていなければ GET で取得した ETag により条件付き更新する。Google の日時が変わっていれば、その現在値を Notion に反映する。基準がない既存行は Google の日時で初期化する。
 
 `sync:discord_notion_queue` の各要素は `id` と `op`（`upsert` / `delete` / `notify`）を持つ。新規イベントの通知が未完了なら `notification: {channel_id, message_id?}` を付加する。`message_id` は投稿結果を取得した後だけ記録し、リアクションの再試行に使う。同期未完了は `upsert`、同期成功後の通知未完了は `notify` として保存する。完了後はqueueから取り除く。通知なしの従来の `upsert` / `delete` 要素も読み込めるが、旧queueに失われた通知の要否は復元できない。旧実装は `notify` を理解しないため、保留通知がある状態での旧版への切戻しは再同期・通知消失の可能性がある。
 

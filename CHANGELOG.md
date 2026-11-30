@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.7.2...v0.8.0) (2026-11-30)
+
+
+### Features
+
+* **calendar:** Discord カレンダーと予定同期を拡張する ([e0012a4](https://github.com/ichipiro/IE_Event_Bot/commit/e0012a4fb5ad0c41bc6b20d30626948d0447f3ca))
+* **calendar:** Discord カレンダーと予定同期を拡張する ([793cb0a](https://github.com/ichipiro/IE_Event_Bot/commit/793cb0a4f4cf9a6959f292fa8333b672d0194770))
+
 ## [0.7.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.7.1...v0.7.2) (2026-11-09)
 
 

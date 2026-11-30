@@ -4,32 +4,42 @@ import json
 from copy import deepcopy
 
 PENDING_FIELD = "_pending_sync"
+CREATION_NOTICE_FIELD = "_creation_notice"
 
 
-def split_snapshot(snapshot: dict) -> tuple[dict, list]:
-    """既存の指紋形式を読み、追加した残件情報だけを比較対象から除く。"""
+def split_snapshot(snapshot: dict, *, creation_notices: dict | None = None) -> tuple[dict, list]:
+    """保存済みの通知と残件を、イベントの指紋から取り除く。"""
     observed, pending = dict(snapshot), []
     for event_id, text in snapshot.items():
         try:
             value = json.loads(text)
         except (TypeError, ValueError):
             continue  # 旧形式の扱いは通常の差分判定へ委ねる。
-        if not isinstance(value, dict) or PENDING_FIELD not in value:
+        if not isinstance(value, dict) or (CREATION_NOTICE_FIELD not in value and PENDING_FIELD not in value):
             continue
-        op = value.pop(PENDING_FIELD)
-        if (
-            not isinstance(op, dict)
-            or op.get("id") != event_id
-            or op.get("op") not in ("upsert", "delete", "notify")
-            or set(op) - {"op", "id", "notification"}
-            or value.get("id") != event_id
-        ):
-            raise RuntimeError("discord_snapshot_pending_invalid")
-        pending.append(op)
-        if op["op"] == "delete":
-            observed.pop(event_id, None)
-        else:
-            observed[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        if CREATION_NOTICE_FIELD in value:
+            notice = value.pop(CREATION_NOTICE_FIELD)
+            if (value.get("id") != event_id or not isinstance(notice, dict)
+                    or any(not isinstance(notice.get(key), str) or not notice[key].strip()
+                           for key in ("channel_id", "message_id"))):
+                raise RuntimeError("discord_creation_notice_invalid")
+            if creation_notices is not None:
+                creation_notices[event_id] = notice
+        if PENDING_FIELD in value:
+            op = value.pop(PENDING_FIELD)
+            if (
+                not isinstance(op, dict)
+                or op.get("id") != event_id
+                or op.get("op") not in ("upsert", "delete", "notify")
+                or set(op) - {"op", "id", "notification"}
+                or value.get("id") != event_id
+            ):
+                raise RuntimeError("discord_snapshot_pending_invalid")
+            pending.append(op)
+            if op["op"] == "delete":
+                observed.pop(event_id, None)
+                continue
+        observed[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
     return observed, pending
 
 
@@ -55,6 +65,15 @@ def merge_retry_ops(snapshot_ops: list, queue_ops: list) -> list:
         if old_delivery is None:
             previous["notification"] = new_delivery
             continue
+        if isinstance(old_delivery, dict) and isinstance(new_delivery, dict):
+            old_revision = old_delivery.get("revision", 0)
+            new_revision = new_delivery.get("revision", 0)
+            if (type(old_revision) is int and type(new_revision) is int
+                    and old_revision != new_revision):
+                # 日程変更通知の新しい版は、古いsnapshotの投稿済みIDで戻さない。
+                if new_revision > old_revision:
+                    previous["notification"] = new_delivery
+                continue
         if (
             not isinstance(old_delivery, dict)
             or not isinstance(new_delivery, dict)
@@ -64,19 +83,33 @@ def merge_retry_ops(snapshot_ops: list, queue_ops: list) -> list:
                 and new_delivery.get("message_id")
                 and old_delivery["message_id"] != new_delivery["message_id"]
             )
+            or (
+                old_delivery.get("reply_to")
+                and new_delivery.get("reply_to")
+                and old_delivery["reply_to"] != new_delivery["reply_to"]
+            )
         ):
             raise RuntimeError("discord_notification_state_conflict")
-        if new_delivery.get("message_id"):
+        if new_delivery.get("message_id") or (
+            not old_delivery.get("message_id") and new_delivery.get("reply_to") and not old_delivery.get("reply_to")
+        ):
             previous["notification"] = new_delivery
     return list(merged.values())
 
 
-def snapshot_with_pending(current: dict, previous: dict, pending: list) -> dict:
-    """未処理の削除・通知も含めて、指紋と残件を1回のKV putにまとめる。"""
+def snapshot_with_pending(
+    current: dict, previous: dict, pending: list, *, creation_notices: dict | None = None,
+) -> dict:
+    """指紋と作成通知、未処理の操作を1回のKV putにまとめる。"""
     snapshot = dict(current)
+    for event_id, notice in (creation_notices or {}).items():
+        if event_id in current:
+            value = json.loads(current[event_id])
+            value[CREATION_NOTICE_FIELD] = notice
+            snapshot[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
     for op in pending:
         event_id = op["id"]
-        text = current.get(event_id, previous.get(event_id))
+        text = snapshot.get(event_id, previous.get(event_id))
         try:
             value = json.loads(text) if text else None
         except (TypeError, ValueError):

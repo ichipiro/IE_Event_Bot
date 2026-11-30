@@ -14,9 +14,11 @@ from discord_notion_sync import run_discord_notion_poll_sync
 from google_auth import describe_google_auth_sources, set_google_access_token
 from google_apply_sync import apply_google_events
 from google_calendar_sync import run_google_delta_fetch
+from google_recurring import RECURRING_STATE_KEY
 from google_watch import ensure_watch_active
 from health_checks import run_connectivity_checks
 from jobs import run_auto_clean_job, run_day_before_reminder_job, run_qa_notification_job
+from notion_schedule_requests import ScheduleBatch, apply_notion_schedule_requests, finish_notion_schedule_requests
 from state import JobStateWriteError, StateStore
 from sync_lock_do import SyncCoordinator
 from sync_lock_release import (
@@ -166,6 +168,25 @@ class Default(WorkerEntrypoint):
                 from google_webhook_queue import enqueue
                 return await enqueue(self.env, request)
             return await self._handle_gcal_webhook(request, state)
+
+        if path == "/discord/interactions":
+            from discord_calendar_interactions import handle_calendar_interaction
+
+            payload, status = await handle_calendar_interaction(
+                self.env, getattr(self, "ctx", None), request, method=method,
+            )
+            return _json_response(payload, status=status)
+
+        if path == "/calendar":
+            from discord_calendar_web import serve_calendar_web
+
+            return await serve_calendar_web(self.env, request, method=method)
+
+        if path in ("/", "/activity", "/activity.js", "/activity.css"):
+            from discord_calendar_activity import calendar_activity_enabled, serve_calendar_activity
+
+            if path != "/" or calendar_activity_enabled(self.env):
+                return await serve_calendar_activity(self.env, request, path=path, method=method)
 
         # Q&A 未回答更新通知ジョブを実行
         if path == "/jobs/qa-check":
@@ -492,17 +513,48 @@ class Default(WorkerEntrypoint):
                         status=503 if source == "webhook" else 200,
                     )
             mode = self._sync_all_mode()
+            notion_schedule = None
+
+            async def check_owner():
+                await self._require_sync_owner(lock_owner)
+
+            if source in ("cron", "manual", "jobs") and _bool_env(getattr(run_env, "NOTION_SCHEDULE_REQUESTS_ENABLED", None)):
+                if not lock_owner or not state.enabled():
+                    notion_schedule = ScheduleBatch(errors=["notion_schedule_sync_state_required"])
+                elif not (
+                    _bool_env(getattr(run_env, "SYNC_ALL_INCLUDE_DISCORD_NOTION", None))
+                    and _bool_env(getattr(run_env, "DISCORD_SYNC_ENABLED", None), default=True)
+                    and getattr(run_env, "DISCORD_TOKEN", None) and getattr(run_env, "DISCORD_GUILD_ID", None)
+                ):
+                    notion_schedule = ScheduleBatch(errors=["notion_schedule_google_discord_sync_required"])
+                else:
+                    notion_schedule = await apply_notion_schedule_requests(run_env, state, check_owner)
             # Google 差分取得
             google_result = await (google_fetcher or run_google_delta_fetch)(run_env, state, commit_cursor=False)
             await self._require_sync_owner(lock_owner)
             apply_result = {"ok": True, "skipped": True}
             if google_result.get("ok"):
                 selected_applier = google_applier or apply_google_events
+                recurring_state = google_result.get("recurring_state")
+                apply_options = {}
+                if recurring_state is not None:
+                    apply_options["recurring_selection"] = set(google_result["recurring_selected_ids"])
+                if notion_schedule is not None and notion_schedule.confirmed_singles:
+                    apply_options["confirmed_singles"] = notion_schedule.confirmed_singles
                 apply_result = await selected_applier(
                     run_env,
                     state,
                     google_result.get("items") or [],
+                    **apply_options,
                 )
+                if (recurring_state is not None and state.enabled()
+                        and "pending_events" in apply_result):
+                    # 選出済みにする前に、失敗分を含む未処理分の保存を完了させる。
+                    await self._require_sync_owner(lock_owner)
+                    await state.put_json_if_changed(RECURRING_STATE_KEY, recurring_state)
+                # 通常の同期結果には台帳を載せず、取得結果の形式を維持する。
+                google_result.pop("recurring_state", None)
+                google_result.pop("recurring_selected_ids", None)
             """
             - Google差分取得成功
             - Google apply 成功
@@ -525,6 +577,12 @@ class Default(WorkerEntrypoint):
                 and bool(apply_result.get("ok"))
                 and bool(discord_result.get("ok"))
             )
+            schedule_detail = {}
+            if notion_schedule is not None:
+                if ok and apply_result.get("pending_events") == 0 and discord_result.get("pending_changes") == 0:
+                    await finish_notion_schedule_requests(run_env, notion_schedule, check_owner)
+                schedule_detail["notion_schedule"] = notion_schedule.detail()
+                ok = ok and not notion_schedule.errors
             # 成功時に最終同期時刻を保存
             if ok and state.enabled():
                 await state.set_sync_last_epoch_now()
@@ -538,6 +596,7 @@ class Default(WorkerEntrypoint):
                         "google_ok": bool(google_result.get("ok")),
                         "google_apply_ok": bool(apply_result.get("ok")),
                         "discord_notion_ok": bool(discord_result.get("ok")),
+                        **schedule_detail,
                     },
                 )
             return _json_response(
@@ -548,6 +607,7 @@ class Default(WorkerEntrypoint):
                     "google": google_result,
                     "google_apply": apply_result,
                     "discord_notion": discord_result,
+                    **schedule_detail,
                 },
                 status=200 if ok else 500,
             )

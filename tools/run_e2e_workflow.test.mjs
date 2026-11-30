@@ -20,7 +20,10 @@ import {
   runDeployAndSyncLockSmoke,
   runDeployAndSyncFaultsSmoke,
   runDeployAndGoogleSyncSmoke,
+  runDeployAndScheduleFeaturesSmoke,
+  runScheduleFeaturesRecovery,
   runGoogleCalendarCheck,
+  runDeployAndRegisterCalendar,
   runDeployAndDiscordKvSmoke,
   runDeployAndDiscordBatchSmoke,
   runDeployAndDiscordBatchGoogleSmoke,
@@ -48,6 +51,96 @@ import {
 
 
 const RUN_ID = "E2E-20260901T000000Z-1234abcd";
+
+for (const failure of [null, "owner", "other_dirty", "outcome"]) {
+  test(`日程変更E2Eの失敗したrunの回収: ${failure ?? "成功"}`, async () => {
+    const mode = "deploy-and-schedule-features-recovery";
+    assert.equal(selectWorkflowRunId(mode, RUN_ID), RUN_ID);
+    assert.throws(() => selectWorkflowRunId(mode, ""), /recovery_run_id_invalid/);
+    let reads = 0;
+    const { calls, callTool } = stateWorkflowFixture({
+      read_status: async () => {
+        const initial = ++reads === 1;
+        return {
+          ok: true, mode: "e2e", orchestrated_writes_enabled: false,
+          worker_version: { tag: RUN_ID, id_sha256: (initial ? "a" : "b").repeat(64) },
+          scenarios: {
+            schedule_features: {
+              present: true, dirty: initial, run_id: failure === "owner" ? "other" : RUN_ID,
+              stage: initial ? "preparing" : "cleanup", outcome: failure === "outcome" ? "passed" : "failed_clean",
+              stages: { schedule_features_cleanup: 200 },
+            },
+            google_sync: { dirty: failure === "other_dirty" },
+          },
+        };
+      },
+      deploy_e2e: async () => ({ ok: true, version_sha256: "b".repeat(64) }),
+    });
+    const task = runScheduleFeaturesRecovery(callTool, RUN_ID);
+    if (failure) {
+      await assert.rejects(task, /schedule_features_recovery_(owner|outcome)_mismatch/);
+    } else {
+      assert.deepEqual(await task, { ok: true, recovered: "schedule_features" });
+    }
+    if (["owner", "other_dirty"].includes(failure)) {
+      assert.deepEqual(calls.map(({ name }) => name), ["read_status"]);
+    } else {
+      assert.deepEqual(calls.map(({ name }) => name), ["read_status", "deploy_e2e", "cleanup_run", "read_status"]);
+      assert.equal(calls[1].args.previous_version_sha256, "a".repeat(64));
+      assert.equal(calls[2].args.confirmation, `cleanup:schedule_features:${RUN_ID}`);
+    }
+  });
+}
+
+for (const failure of [null, "phase", "evidence", "version", "cleanup"]) {
+  test(`日程変更E2Eの全段階・回収・証跡の確認: ${failure ?? "成功"}`, async () => {
+    const stages = ["prepare", "initial", "requests", "conflict", "reminder", "rollover"];
+    const version = { tag: RUN_ID, id_sha256: "a".repeat(64) };
+    const { calls, callTool } = stateWorkflowFixture({
+      preflight: async () => ({ ok: true, e2e_status: {
+        worker_version: failure === "version" ? { ...version, tag: "other" } : version,
+        scenario_routes_enabled: { schedule_features: true },
+      } }),
+      trigger_sync: async ({ sync_phase }) => failure === "phase" && sync_phase === "requests"
+        ? { ok: false, error: "schedule_features_request_failed" }
+        : { ok: true, run_id: RUN_ID, status: 200, dirty: true, execution_status: sync_phase },
+      cleanup_run: async () => ({ ok: failure !== "cleanup", error: "schedule_features_cleanup_failed" }),
+      read_status: async () => ({
+        ok: true, worker_version: version, services: {}, scenarios: {
+          schedule_features: {
+            present: true, run_id: RUN_ID, dirty: false, outcome: "passed", stage: "cleanup",
+            stages: Object.fromEntries([...stages, "cleanup"].map((phase) => [
+              `schedule_features_${phase}`, failure === "evidence" && phase === "conflict" ? null : 200,
+            ])),
+          },
+        },
+      }),
+    }, "schedule_features");
+    const expectedError = {
+      phase: "schedule_features_request_failed", evidence: "schedule_features_outcome_failed",
+      version: "schedule_features_version_mismatch", cleanup: "cleanup_run_failed",
+    };
+    const task = runDeployAndScheduleFeaturesSmoke(callTool, RUN_ID, { cleanup: { attempts: 1 } });
+    if (failure) {
+      await assert.rejects(task, (error) => error.code === expectedError[failure]);
+    } else {
+      assert.deepEqual(await task, { ok: true, scenarios: ["schedule_features"] });
+    }
+    const operations = calls.filter(({ name }) => name === "trigger_sync");
+    assert.deepEqual(operations.map(({ args }) => args.sync_phase),
+      failure === "version" ? [] : failure === "phase" ? stages.slice(0, 3) : stages);
+    assert.ok(operations.every(({ args }) => args.scenario === "schedule_features" &&
+      args.run_id === RUN_ID && args.version_sha256 === version.id_sha256));
+    assert.deepEqual(calls.filter(({ name }) => name === "cleanup_run").map(({ args }) => args),
+      failure === "version" ? [] : [{
+        run_id: RUN_ID, service: "schedule_features", confirmation: `cleanup:schedule_features:${RUN_ID}`,
+      }]);
+    assert.equal(COMMANDS.includes("deploy-and-schedule-features-smoke"), true);
+    assert.deepEqual(touchedServicesFromAudit(operations.map(({ name, args }) => ({
+      run_id: RUN_ID, phase: "start", tool: name, target: args.scenario, sync_phase: args.sync_phase,
+    })), RUN_ID), failure === "version" ? [] : ["schedule_features"]);
+  });
+}
 
 for (const failure of [null, "notify", "missing_stage"]) {
   test(`通常Q&Aの段階実行・読戻し・回収: ${failure}`, async () => {
@@ -1551,6 +1644,31 @@ for (const classification of ["calendar_empty", "calendar_active", "calendar_del
     }
     assert.equal(calls.filter(c => c.name === "trigger_sync")[0].args.sync_phase, "inspect");
     assert.equal(calls.filter(c => c.name === "cleanup_run").length, 0);
+  });
+}
+
+for (const versionVerified of [true, false]) {
+  test(`カレンダー登録のworkflowは確認済みの版でだけ登録する: ${versionVerified}`, async () => {
+    const mode = "deploy-and-register-calendar";
+    const versionSha256 = "a".repeat(64);
+    const { calls, callTool } = stateWorkflowFixture({
+      deploy_e2e: async () => ({ ok: true, version_verified: versionVerified, version_sha256: versionSha256 }),
+    });
+    const registrations = [];
+    const registerImpl = async (runId, version) => {
+      registrations.push({ runId, version });
+      return { ok: true, status: 200 };
+    };
+    const registration = runDeployAndRegisterCalendar(callTool, RUN_ID, { registerImpl });
+    if (versionVerified) {
+      assert.deepEqual(await registration, { ok: true, status: 200 });
+      assert.deepEqual(registrations, [{ runId: RUN_ID, version: versionSha256 }]);
+    } else {
+      await assert.rejects(registration, /calendar_registration_version_unverified/);
+      assert.deepEqual(registrations, []);
+    }
+    assert.deepEqual(calls.map(({ name }) => name), ["deploy_e2e"]);
+    assert.deepEqual(parseArguments([mode, "--run-id", RUN_ID]), { command: mode, runId: RUN_ID });
   });
 }
 

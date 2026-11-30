@@ -8,6 +8,13 @@ from workers import fetch as _runtime_fetch
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_auth import get_google_access_token
 from event_names import REGULAR_MEETING_LABEL, is_regular_meeting
+from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
+from notion_schedule_store import (
+    NotionScheduleError,
+    read_schedule_baseline,
+    save_schedule_baseline,
+    schedule_confirmed_date,
+)
 
 _DISCORD_ACK_PENDING = "_ie_discord_ack_pending"
 
@@ -76,6 +83,13 @@ def _parse_rfc3339(value: str | None):
         return None
 
 
+def _at_least_as_recent(candidate: dict, previous: dict) -> bool:
+    candidate_time = _parse_rfc3339(candidate.get("updated"))
+    previous_time = _parse_rfc3339(previous.get("updated"))
+    return (candidate_time is None or previous_time is None or candidate_time.tzinfo is None
+            or previous_time.tzinfo is None or candidate_time >= previous_time)
+
+
 def _to_discord_iso(dt):
     """Discord API 向けの UTC ISO8601(Z) へ変換する。"""
     if dt is None:
@@ -135,6 +149,31 @@ def _build_notion_date(event: dict):
     if end_iso:
         payload["end"] = end_iso
     return payload
+
+
+def _tracked_schedule(event: dict, recurring_selection: set[str] | None) -> dict | None:
+    """直接編集の対象になるGoogle予定の日時を正規化する。"""
+    private = _google_private_props(event)
+    if str(private.get("ie_origin") or "").strip().lower() == "discord" or event.get("recurrence"):
+        return None
+    if event.get("recurringEventId") and (recurring_selection is None or event.get("id") not in recurring_selection):
+        return None
+    try:
+        return google_schedule(event)
+    except ScheduleValueError:
+        return None
+
+
+async def _can_skip_internal_date(env, state, page: dict, event_id: str, schedule: dict) -> bool:
+    """Googleの日時が変わっていなければ、内部ページの有効な日時を残す。"""
+    baseline = await read_schedule_baseline(env, state, str(page["id"]), event_id)
+    if baseline != schedule:
+        return False
+    try:
+        requested_schedule(schedule_confirmed_date(env, page), end_exclusive=True)
+    except (NotionScheduleError, ScheduleValueError):
+        return False
+    return True
 
 
 def _notion_extract_rich_text(page: dict | None, prop_name: str):
@@ -652,7 +691,7 @@ ws    Discord ID(message_id / mapped_id) 探索順:
 async def apply_google_events(
     env, state, events: list[dict], *, discord_syncer=None, notion_updater=None,
     recurring_selection: set[str] | None = None,
-    confirmed_singles: dict[str, dict] | None = None,
+    confirmed_events: dict[str, dict] | None = None,
 ):
     """
     Google Calendar のイベント一覧を受け取り、Notion と Discord に反映する。
@@ -662,6 +701,11 @@ async def apply_google_events(
     external_db = _env_text(env, "NOTION_EVENT_ID", "")
     if not _env_text(env, "NOTION_TOKEN", "") or not internal_db:
         return {"ok": False, "error": "missing_notion_env", "processed": 0}
+    track_notion_schedule = (
+        state.enabled()
+        and _env_bool(env, "NOTION_SCHEDULE_REQUESTS_ENABLED", False)
+        and internal_db.replace("-", "").lower() != external_db.replace("-", "").lower()
+    )
 
     # 1回あたりの最大処理件数を決める
     queue_key = "sync:google_apply_queue"
@@ -684,19 +728,19 @@ async def apply_google_events(
         queued_events = []
  
     # 今回渡されたイベントと、前回残りをマージ
-    # 申請の直後に一覧へ載っていなくても、Googleが確認した単発予定を反映する。
-    confirmed_singles = confirmed_singles or {}
-    unlisted = dict(confirmed_singles)
+    # 一覧にまだ載っていない確定日時も反映する。繰り返し予定は選出中の回に限定する。
+    selected_ids = recurring_selection or set()
+    unlisted = {
+        event_id: event for event_id, event in (confirmed_events or {}).items()
+        if not event.get("recurringEventId") or event_id in selected_ids
+    }
+    confirmed_ids = set(unlisted)
     incoming_events = []
     for event in events or []:
         confirmed = unlisted.pop(str((event or {}).get("id") or ""), None)
-        if confirmed is not None and event.get("status") != "cancelled":
-            listed_updated = _parse_rfc3339(event.get("updated"))
-            confirmed_updated = _parse_rfc3339(confirmed.get("updated"))
-            if (listed_updated is None or confirmed_updated is None
-                    or listed_updated.tzinfo is None or confirmed_updated.tzinfo is None
-                    or listed_updated <= confirmed_updated):
-                event = confirmed
+        if (confirmed is not None and event.get("status") != "cancelled"
+                and _at_least_as_recent(confirmed, event)):
+            event = confirmed
         incoming_events.append(event)
     incoming_events.extend(unlisted.values())
     if recurring_selection is not None:
@@ -718,13 +762,16 @@ async def apply_google_events(
             continue
         if event_id in known_ids:
             queued = merged_queue[queue_positions[event_id]]
+            if (event_id in confirmed_ids and event.get("status") != "cancelled"
+                    and (queued.get("status") == "cancelled" or not _at_least_as_recent(event, queued))):
+                continue
             pending_hash = (queued or {}).get(_DISCORD_ACK_PENDING)
             visibility_changed = is_regular_meeting(str(event.get("summary") or "")) != is_regular_meeting(
                 str((queued or {}).get("summary") or "")
             )
-            # 申請確認済みの単発、選出中の回の新版、公開区分変更、ack待ちの編集・取消を優先する。
+            # Googleで確認した日時、選出中の回の新版、公開区分変更、ack待ちの編集・取消を優先する。
             recurring_refresh = recurring_selection is not None and bool(event.get("recurringEventId"))
-            if event_id in confirmed_singles or recurring_refresh or visibility_changed or (pending_hash and (
+            if event_id in confirmed_ids or recurring_refresh or visibility_changed or (pending_hash and (
                 (event.get("status") == "cancelled") != (queued.get("status") == "cancelled")
                 or google_content_hash(event) != google_content_hash(queued)
             )):
@@ -883,16 +930,26 @@ async def apply_google_events(
             date_prop = _build_notion_date(event)
             if not date_prop:
                 continue
+            tracked_schedule = (
+                _tracked_schedule(event, recurring_selection)
+                if track_notion_schedule and (not page or _page_in_database(page, internal_db))
+                else None
+            )
 
             # 内部Notionページを更新または作成
             # 既存ページがある場合は更新
             if page:
+                internal_date = date_prop
+                if tracked_schedule is not None and await _can_skip_internal_date(
+                    env, state, page, google_event_id, tracked_schedule,
+                ):
+                    internal_date = None
                 ok = await (notion_updater or _notion_update_event)(
                     env,
                     page["id"],
                     name=name,
                     content=content,
-                    date_prop=date_prop,
+                    date_prop=internal_date,
                     event_url=event_url,
                     google_event_id=google_event_id,
                     location=location,
@@ -903,6 +960,8 @@ async def apply_google_events(
                     errors.append(f"notion_internal_update_failed:{google_event_id}")
                 else:
                     internal_map[google_event_id] = str(page["id"])
+                    if tracked_schedule is not None and internal_date is not None:
+                        await save_schedule_baseline(env, state, str(page["id"]), google_event_id, tracked_schedule)
             # ページが無い場合は作成
             elif not skip_internal_create and not origin_discord_event_id:
                 page_id = await _notion_create_event(
@@ -925,6 +984,8 @@ async def apply_google_events(
                     continue
                 page = {"id": page_id, "properties": {}}
                 internal_map[google_event_id] = str(page_id)
+                if tracked_schedule is not None:
+                    await save_schedule_baseline(env, state, str(page_id), google_event_id, tracked_schedule)
 
             # 外部Notionページを更新または作成
             if external_db and not exclude_external:

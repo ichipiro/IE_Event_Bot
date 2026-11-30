@@ -144,7 +144,7 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 | `deploy-and-qa-normal-smoke` | 空の専用Q&A DBに3件を作り、通常HTTPハンドラによる全件取得・採番・共有cache・通知・重複抑止と回収を検証する |
 | `deploy-and-reminder-normal-smoke` | 空の専用Guildへ4予定を作成し、通常HTTPハンドラの全件取得・2件選別・共有KV・通知・別HTTP重複抑止を検証して回収する |
 | `deploy-and-reminder-smoke` | 専用 Worker を deploy し、所有 Scheduled Event の前日通知と重複抑止を検証後、Discord event と message を cleanup する |
-| `deploy-and-schedule-features-smoke` | 専用 Worker で定例会の通知先と公開除外、繰り返し予定の翌日切り替え、単発・繰り返し予定の Notion 日程申請と競合を検証し、所有資源を回収する |
+| `deploy-and-schedule-features-smoke` | 専用 Worker で定例会の通知先と公開除外、繰り返し予定の翌日切り替え、既存 Notion 行の初回同期、単発・繰り返し予定の「日時」の直接編集と競合を検証し、所有資源を回収する |
 | `deploy-and-schedule-features-recovery` | 回収が残った日程変更シナリオの run ID と所有状態を照合し、専用 Worker から該当 run の資源を回収する |
 | `deploy-and-notion-cleanup-normal-smoke` | 通常HTTPハンドラで専用DB全件取得・期限判定・共有KV・別HTTPのinterval guardを検証し、所有ページと共有キーを回収する |
 | `deploy-and-notion-cleanup-smoke` | 専用 Worker を deploy し、所有する期限到来・将来日時の Notion page だけで期限判定と interval guard を検証後、両 page を cleanup する |

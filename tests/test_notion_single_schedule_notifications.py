@@ -1,68 +1,50 @@
-"""単発Notion日程申請だけがDiscord変更通知を追加する。"""
+"""内部DBの単発予定の日程変更通知と、同期の書き戻しを検証する。"""
 
 import asyncio
-import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
-from state import StateStore
+import discord_notion_sync as sync
 import notion_schedule_store as notion
-from tests.conftest import Response
+from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
+from state import StateStore
+from tests.fakes import MemoryKV
 from tests.test_discord_notification_retry import QUEUE, poll, prepare
 
 
 PAGE_ID = "12345678-1234-1234-1234-123456789abc"
 DATABASE_ID = "11111111-1111-1111-1111-111111111111"
-RECEIPT_KEY = "sync:notion_schedule_request:" + PAGE_ID.replace("-", "").lower()
+NOTICE_KEY = notion.schedule_notice_key(PAGE_ID)
 BASELINE = {"start": {"dateTime": "2099-01-01T01:00:00Z"}, "end": {"dateTime": "2099-01-01T02:00:00Z"}}
 DESIRED = {"start": {"dateTime": "2099-01-02T01:00:00Z"}, "end": {"dateTime": "2099-01-02T02:00:00Z"}}
 
 
-def prepare_request(monkeypatch, *, limit=5):
+def set_event_date(event, schedule):
+    event["scheduled_start_time"] = schedule["start"]["dateTime"]
+    event["scheduled_end_time"] = schedule["end"]["dateTime"]
+
+
+def prepare_edit(monkeypatch, *, limit=5):
     env, events, calls, failures = prepare(monkeypatch, limit=limit)
     env.NOTION_SCHEDULE_REQUESTS_ENABLED = "true"
     env.GOOGLE_RECURRING_NEXT_ONLY = "false"
     env.GOOGLE_CALENDAR_ID = "test-calendar"
-    env.NOTION_EVENT_INTERNAL_ID = DATABASE_ID
-    env.NOTION_TOKEN = "test-notion"
-    events[0].update({
-        "scheduled_start_time": BASELINE["start"]["dateTime"],
-        "scheduled_end_time": BASELINE["end"]["dateTime"],
-    })
+    set_event_date(events[0], BASELINE)
     state = StateStore(env)
     asyncio.run(state.set_gcal_discord_map({"google-single": "event-0"}))
     asyncio.run(state.set_gcal_notion_map({"internal": {"google-single": PAGE_ID}, "external": {}}))
-    receipt = {"calendar_id": env.GOOGLE_CALENDAR_ID, "series_id": None,
-               "event_id": "google-single", "baseline": deepcopy(BASELINE), "desired": deepcopy(DESIRED)}
-    asyncio.run(state.put_json(RECEIPT_KEY, receipt))
-    page = {
-        "id": PAGE_ID, "parent": {"database_id": DATABASE_ID}, "archived": False,
-        "properties": {
-            notion.REQUEST_STATUS: {"status": {"name": notion.IN_PROGRESS}},
-            notion.REQUEST_DATE: {"date": {"start": "2099-01-02T10:00:00+09:00", "end": "2099-01-02T11:00:00+09:00"}},
-        },
-    }
-    reads = []
-    read_status = [200]
-
-    async def fetch(url, options=None):
-        assert url == f"https://api.notion.com/v1/pages/{PAGE_ID}"
-        assert options is not None
-        assert options["method"] == "GET"
-        reads.append(url)
-        return Response(json.dumps(page), status=read_status[0])
-
-    monkeypatch.setattr(notion, "fetch", fetch)
     assert poll(env)["ok"]
-    assert reads == []
-    events[0]["scheduled_start_time"] = DESIRED["start"]["dateTime"]
-    events[0]["scheduled_end_time"] = DESIRED["end"]["dateTime"]
-    return env, events, calls, failures, page, receipt, reads, read_status
+
+    notice = {"calendar_id": env.GOOGLE_CALENDAR_ID, "event_id": "google-single", "schedule": deepcopy(DESIRED)}
+    asyncio.run(state.put_json(NOTICE_KEY, notice))
+    set_event_date(events[0], DESIRED)
+    return env, events, calls, failures, notice
 
 
-def test_notion_single_request_notifies_once_without_reverse_upsert(monkeypatch):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
+def test_notion_single_date_edit_notifies_once_without_reverse_upsert(monkeypatch):
+    env, _, calls, _, _ = prepare_edit(monkeypatch)
 
     assert poll(env)["ok"]
     assert poll(env)["processed_changes"] == 0
@@ -76,29 +58,34 @@ def test_notion_single_request_notifies_once_without_reverse_upsert(monkeypatch)
     }
     assert calls["post_channels"] == ["channel", "channel"]
     assert len(calls["reaction"]) == 1
-    assert len(reads) == 1
+    assert asyncio.run(StateStore(env).get_json(NOTICE_KEY)) is None
 
 
-@pytest.mark.parametrize("case", ["disabled", "normal_google_edit", "different_calendar", "different_event", "series", "archived", "different_desired", "body_only", "unchanged_time"])
-def test_unrelated_changes_do_not_become_notion_request_notifications(monkeypatch, case):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
+@pytest.mark.parametrize("case", [
+    "disabled", "no_notion_edit", "different_calendar", "different_event", "not_mapped",
+    "different_date", "malformed_date", "body_only", "unchanged_time",
+])
+def test_unrelated_changes_do_not_become_notion_date_notifications(monkeypatch, case):
+    env, events, calls, _, notice = prepare_edit(monkeypatch)
+    state = StateStore(env)
     if case == "disabled":
         env.NOTION_SCHEDULE_REQUESTS_ENABLED = "false"
-    elif case == "normal_google_edit":
-        page["properties"][notion.REQUEST_STATUS]["status"]["name"] = notion.DONE
-    elif case in ("different_calendar", "different_event", "series"):
-        key, value = {"different_calendar": ("calendar_id", "other-calendar"),
-                      "different_event": ("event_id", "another-event"), "series": ("series_id", "series-id")}[case]
-        receipt[key] = value
-        asyncio.run(StateStore(env).put_json(RECEIPT_KEY, receipt))
-    elif case == "archived":
-        page["archived"] = True
-    elif case == "different_desired":
+    elif case == "no_notion_edit":
+        asyncio.run(state.put_json(NOTICE_KEY, None))
+    elif case in ("different_calendar", "different_event"):
+        key = {"different_calendar": "calendar_id", "different_event": "event_id"}[case]
+        notice[key] = "other-id"
+        asyncio.run(state.put_json(NOTICE_KEY, notice))
+    elif case == "not_mapped":
+        asyncio.run(state.set_gcal_notion_map({"internal": {}, "external": {}}))
+    elif case == "different_date":
         events[0]["scheduled_start_time"] = "2099-01-03T01:00:00Z"
         events[0]["scheduled_end_time"] = "2099-01-03T02:00:00Z"
+    elif case == "malformed_date":
+        notice["schedule"] = {"start": {"dateTime": "invalid"}}
+        asyncio.run(state.put_json(NOTICE_KEY, notice))
     else:
-        events[0]["scheduled_start_time"] = BASELINE["start"]["dateTime"]
-        events[0]["scheduled_end_time"] = BASELINE["end"]["dateTime"]
+        set_event_date(events[0], BASELINE)
         if case == "body_only":
             events[0]["description"] = "本文のみの変更"
 
@@ -106,43 +93,39 @@ def test_unrelated_changes_do_not_become_notion_request_notifications(monkeypatc
     assert len(calls["post"]) == 1
 
 
-@pytest.mark.parametrize("failure", ["read", "missing_receipt", "stale_receipt"])
-def test_unreadable_request_or_delayed_receipt_keeps_snapshot_for_retry(monkeypatch, failure):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
-    before = deepcopy(env.STATE_KV.data)
-    if failure == "read":
-        read_status[0] = 503
-    elif failure == "missing_receipt":
-        env.STATE_KV.data.pop(RECEIPT_KEY)
-    else:
-        receipt["desired"] = deepcopy(BASELINE)
-        asyncio.run(StateStore(env).put_json(RECEIPT_KEY, receipt))
+def test_failed_queue_save_leaves_notion_notice_marker_for_retry(monkeypatch):
+    env, _, calls, failures, notice = prepare_edit(monkeypatch)
+    original_put = env.STATE_KV.put
+    missing = True
 
-    failed = poll(env)
+    async def put(key, value, **kwargs):
+        nonlocal missing
+        if key == QUEUE and missing:
+            missing = False
+            raise RuntimeError("queue_write_failed")
+        return await original_put(key, value, **kwargs)
 
-    assert failed["ok"] is False
-    assert env.STATE_KV.data["discord:snapshot"] == before["discord:snapshot"]
-    assert env.STATE_KV.data[QUEUE] == before[QUEUE]
-    assert len(calls["post"]) == 1
-    assert calls["upsert"] == ["event-0"]
-    receipt["desired"] = deepcopy(DESIRED)
-    asyncio.run(StateStore(env).put_json(RECEIPT_KEY, receipt))
-    read_status[0] = 200
+    monkeypatch.setattr(env.STATE_KV, "put", put)
+    failures["post"] = 1
+    with pytest.raises(RuntimeError, match="queue_write_failed"):
+        poll(env)
+
+    assert asyncio.run(StateStore(env).get_json(NOTICE_KEY)) == notice
     assert poll(env)["ok"]
-    assert len(calls["post"]) == 2
+    assert calls["upsert"] == ["event-0"]
+    assert len(calls["post"]) == 3
+    assert calls["post"][1] == calls["post"][2]
 
 
-def test_notion_notification_retry_uses_existing_queue_without_new_notion_read(monkeypatch):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
+def test_notion_notification_retry_uses_existing_queue_after_marker_is_cleared(monkeypatch):
+    env, _, calls, failures, _ = prepare_edit(monkeypatch)
     failures["post"] = 1
     assert poll(env)["pending_changes"] == 1
-    page["properties"][notion.REQUEST_STATUS]["status"]["name"] = notion.DONE
-    read_status[0] = 503
+    assert asyncio.run(StateStore(env).get_json(NOTICE_KEY)) is None
 
     assert poll(env)["pending_changes"] == 0
 
     assert calls["upsert"] == ["event-0"]
-    assert len(reads) == 1
     assert len(calls["post"]) == 3
     assert calls["post"][2] == calls["post"][1]
     assert calls["post"][2]["message_reference"]["message_id"] == "message-1"
@@ -150,24 +133,24 @@ def test_notion_notification_retry_uses_existing_queue_without_new_notion_read(m
 
 
 def test_deferred_notion_notice_keeps_notify_operation_without_reverse_upsert(monkeypatch):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch, limit=1)
-    asyncio.run(StateStore(env).put_json(QUEUE, [{"op": "delete", "id": "older-event"}]))
+    env, _, calls, _, _ = prepare_edit(monkeypatch, limit=1)
+    state = StateStore(env)
+    asyncio.run(state.put_json(QUEUE, [{"op": "delete", "id": "older-event"}]))
 
     assert poll(env)["pending_changes"] == 1
-    pending = asyncio.run(StateStore(env).get_json(QUEUE))
+    pending = asyncio.run(state.get_json(QUEUE))
     assert isinstance(pending, list)
     assert pending[0]["op"] == "notify"
-    page["properties"][notion.REQUEST_STATUS]["status"]["name"] = notion.DONE
+    assert asyncio.run(state.get_json(NOTICE_KEY)) is None
     assert poll(env)["pending_changes"] == 0
     assert calls["upsert"] == ["event-0"]
     assert len(calls["post"]) == 2
 
 
-def test_all_day_request_matches_existing_discord_projection(monkeypatch):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
-    receipt["desired"] = {"start": {"date": "2099-01-02"}, "end": {"date": "2099-01-03"}}
-    asyncio.run(StateStore(env).put_json(RECEIPT_KEY, receipt))
-    page["properties"][notion.REQUEST_DATE]["date"] = {"start": "2099-01-02", "end": None}
+def test_all_day_edit_matches_existing_discord_projection(monkeypatch):
+    env, events, calls, _, notice = prepare_edit(monkeypatch)
+    notice["schedule"] = {"start": {"date": "2099-01-02"}, "end": {"date": "2099-01-03"}}
+    asyncio.run(StateStore(env).put_json(NOTICE_KEY, notice))
     events[0]["scheduled_start_time"] = "2099-01-02T00:00:00Z"
     events[0]["scheduled_end_time"] = "2099-01-02T16:00:00Z"
 
@@ -176,11 +159,67 @@ def test_all_day_request_matches_existing_discord_projection(monkeypatch):
     assert calls["upsert"] == ["event-0"]
 
 
-def test_request_without_notification_channel_does_not_reverse_upsert(monkeypatch):
-    env, events, calls, failures, page, receipt, reads, read_status = prepare_request(monkeypatch)
+def test_edit_without_notification_channel_does_not_reverse_upsert(monkeypatch):
+    env, _, calls, _, _ = prepare_edit(monkeypatch)
     env.EVENT_CREATE_CHANNEL_ID = ""
 
     assert poll(env)["ok"]
     assert poll(env)["processed_changes"] == 0
     assert calls["upsert"] == ["event-0"]
     assert len(calls["post"]) == 1
+
+
+@pytest.mark.parametrize("case", ["metadata_only", "discord_date_changed", "not_mapped"])
+def test_discord_metadata_only_update_preserves_pending_notion_date(monkeypatch, case):
+    env = SimpleNamespace(
+        STATE_KV=MemoryKV(), NOTION_SCHEDULE_REQUESTS_ENABLED="true",
+        GOOGLE_CALENDAR_ID="test-calendar", NOTION_EVENT_INTERNAL_ID=DATABASE_ID,
+        NOTION_EVENT_ID="external-database",
+    )
+    state = StateStore(env)
+    if case != "not_mapped":
+        asyncio.run(state.set_gcal_notion_map({"internal": {"google-single": PAGE_ID}, "external": {}}))
+    asyncio.run(notion.save_schedule_baseline(env, state, PAGE_ID, "google-single", BASELINE))
+    page = {
+        "id": PAGE_ID,
+        "properties": {
+            "日時": {"date": {"start": "2099-01-02T10:00:00+09:00", "end": "2099-01-02T11:00:00+09:00"}},
+            "GoogleイベントID": {"rich_text": [{"plain_text": "google-single"}]},
+        },
+    }
+    google_writes, notion_writes = [], []
+
+    async def query(_env, database_id, *_):
+        return page if database_id == DATABASE_ID else {"id": "external-page"}
+
+    async def update_google(_env, _token, event_id, payload):
+        assert event_id == "google-single"
+        google_writes.append(payload)
+        return True
+
+    async def update_notion(_env, page_id, **values):
+        notion_writes.append((page_id, values))
+        return True
+
+    monkeypatch.setattr(sync, "_notion_query_by_message_id", query)
+    monkeypatch.setattr(sync, "_google_update_event", update_google)
+    monkeypatch.setattr(sync, "_notion_update_event", update_notion)
+
+    event = {"id": "event-0", "name": "Edited name", "description": "Edited description"}
+    discord_schedule = DESIRED if case == "discord_date_changed" else BASELINE
+    set_event_date(event, discord_schedule)
+    assert asyncio.run(sync._sync_discord_event_upsert(env, event, "test-token"))
+
+    [payload] = google_writes
+    assert payload["summary"] == "Edited name"
+    assert [item[0] for item in notion_writes] == [PAGE_ID, "external-page"]
+    assert [item[1]["name"] for item in notion_writes] == ["Edited name", "Edited name"]
+    if case == "metadata_only":
+        assert "start" not in payload and "end" not in payload
+        assert payload["extendedProperties"]["private"][DISCORD_CONTENT_HASH] == google_content_hash(
+            {**payload, **BASELINE},
+        )
+        assert [item[1]["date_prop"] for item in notion_writes] == [None, None]
+    else:
+        assert "start" in payload and "end" in payload
+        assert all(item[1]["date_prop"] for item in notion_writes)

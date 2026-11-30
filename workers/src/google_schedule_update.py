@@ -147,13 +147,7 @@ def _target_matches(event: dict, event_id: str, series_id: str | None) -> bool:
     return isinstance(origin, str) and origin.strip().lower() != "discord"
 
 
-async def set_google_occurrence_schedule(
-    env, token: str, event_id: str, series_id: str | None, baseline: dict, desired: dict,
-    *, before_write: Callable[[], Awaitable[Any]] | None = None,
-) -> dict | None:
-    """基準日時とETagを照合し、希望日時を確認できたGoogle予定を返す。"""
-    baseline = google_schedule(baseline)
-    desired = google_schedule(desired)
+def _event_request(env, token: str, event_id: str, series_id: str | None) -> tuple[str, dict]:
     calendar_id = str(getattr(env, "GOOGLE_CALENDAR_ID", "") or "").strip()
     if (not calendar_id or not isinstance(token, str) or not token.strip()
             or not isinstance(event_id, str) or not event_id
@@ -162,6 +156,10 @@ async def set_google_occurrence_schedule(
     url = ("https://www.googleapis.com/calendar/v3/calendars/"
            f"{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}")
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    return url, headers
+
+
+async def _read_event(url: str, headers: dict, event_id: str, series_id: str | None) -> dict | None:
     response, status = await _request(url, {"method": "GET", "headers": headers})
     if status in (404, 410):
         return None
@@ -169,6 +167,26 @@ async def set_google_occurrence_schedule(
         raise GoogleScheduleError("google_schedule_read_failed")
     current_event = await _event_body(response)
     if not _target_matches(current_event, event_id, series_id):
+        return None
+    return current_event
+
+
+async def read_google_schedule_event(env, token: str, event_id: str, series_id: str | None) -> dict | None:
+    """設定したカレンダーから、同期対象の予定と現在の日時を取得する。"""
+    url, headers = _event_request(env, token, event_id, series_id)
+    return await _read_event(url, headers, event_id, series_id)
+
+
+async def set_google_occurrence_schedule(
+    env, token: str, event_id: str, series_id: str | None, baseline: dict, desired: dict,
+    *, before_write: Callable[[], Awaitable[Any]] | None = None,
+) -> dict | None:
+    """基準日時とETagを照合し、希望日時を確認できたGoogle予定を返す。"""
+    baseline = google_schedule(baseline)
+    desired = google_schedule(desired)
+    url, headers = _event_request(env, token, event_id, series_id)
+    current_event = await _read_event(url, headers, event_id, series_id)
+    if current_event is None:
         return None
     try:
         current = google_schedule(current_event)

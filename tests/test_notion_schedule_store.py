@@ -1,8 +1,7 @@
-"""Notion日程変更申請の取得範囲・状態更新・固定エラーを検証する。"""
+"""Notion内部DBの日時の取得範囲と同期基準を検証する。"""
 
 import asyncio
 import json
-from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -12,22 +11,19 @@ from tests.conftest import Response
 
 
 DATABASE_ID = "0123456789abcdef0123456789abcdef"
+SCHEDULE = {"start": {"date": "2099-01-01"}, "end": {"date": "2099-01-02"}}
 
 
 def environment():
-    return SimpleNamespace(NOTION_EVENT_INTERNAL_ID=DATABASE_ID, NOTION_TOKEN="test-token")
+    return SimpleNamespace(NOTION_EVENT_INTERNAL_ID=DATABASE_ID, NOTION_TOKEN="test-token",
+                           GOOGLE_CALENDAR_ID="calendar-one")
 
 
-def page(page_id="page-one", *, status=store.PENDING, archived=False):
+def page(page_id="page-one", *, archived=False, in_trash=False):
     return {
-        "object": "page", "id": page_id, "archived": archived,
+        "object": "page", "id": page_id, "archived": archived, "in_trash": in_trash,
         "parent": {"type": "database_id", "database_id": DATABASE_ID},
         "properties": {
-            store.REQUEST_STATUS: {"type": "status", "status": {"name": status}},
-            store.REQUEST_DATE: {"type": "date", "date": {
-                "start": "2099-01-02T19:00:00+09:00", "end": "2099-01-02T20:00:00+09:00",
-                "time_zone": None,
-            }},
             "日時": {"type": "date", "date": {"start": "2099-01-01", "end": "2099-01-02"}},
         },
     }
@@ -52,34 +48,37 @@ def install_fetch(monkeypatch, replies):
     return calls
 
 
-def test_query_reads_pending_and_in_progress_from_internal_database_only(monkeypatch):
-    pending, progressing = page(), page("page-two", status=store.IN_PROGRESS)
-    archived = page("archived", archived=True)
-    trashed = page("trashed")
-    trashed["in_trash"] = True
-    calls = install_fetch(monkeypatch, [response({
-        "results": [pending, progressing, archived, trashed, page("done", status=store.DONE)],
-        "has_more": True, "next_cursor": "not-followed",
-    })])
+def test_query_pages_without_extra_columns_and_skips_archived_or_trashed(monkeypatch):
+    first = page()
+    second = page("page-two")
+    calls = install_fetch(monkeypatch, [
+        response({"results": [first, page("archived", archived=True), page("trashed", in_trash=True)],
+                  "has_more": True, "next_cursor": "second-page"}),
+        response({"results": [second], "has_more": False, "next_cursor": None}),
+    ])
 
-    result = asyncio.run(store.list_schedule_requests(environment(), 2))
+    pages, cursor = asyncio.run(store.list_schedule_pages(environment(), 3))
+    assert (pages, cursor) == ([first], "second-page")
+    assert asyncio.run(store.list_schedule_pages(environment(), 3, cursor)) == ([second], None)
 
-    assert result == [pending, progressing]
-    assert len(calls) == 1
     url, method, body, headers = calls[0]
     assert url == f"https://api.notion.com/v1/databases/{DATABASE_ID}/query"
     assert method == "POST"
-    assert body == {"page_size": 2, "filter": {"or": [
-        {"property": store.REQUEST_STATUS, "status": {"equals": store.PENDING}},
-        {"property": store.REQUEST_STATUS, "status": {"equals": store.IN_PROGRESS}},
-    ]}}
+    assert body == {"page_size": 3, "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}
     assert headers["Notion-Version"] == "2022-06-28"
+    assert calls[1][2] == {**body, "start_cursor": "second-page"}
 
 
 def test_query_caps_notion_page_size_at_one_hundred(monkeypatch):
     calls = install_fetch(monkeypatch, [response({"results": [], "has_more": False})])
-    assert asyncio.run(store.list_schedule_requests(environment(), 200)) == []
+    assert asyncio.run(store.list_schedule_pages(environment(), 200)) == ([], None)
     assert calls[0][2]["page_size"] == 100
+
+
+def test_query_can_prioritize_recent_edits(monkeypatch):
+    calls = install_fetch(monkeypatch, [response({"results": [], "has_more": False})])
+    assert asyncio.run(store.list_schedule_pages(environment(), 25, recent=True)) == ([], None)
+    assert calls[0][2]["sorts"] == [{"timestamp": "last_edited_time", "direction": "descending"}]
 
 
 @pytest.mark.parametrize("configuration", ["NOTION_EVENT_INTERNAL_ID", "NOTION_TOKEN"])
@@ -88,62 +87,40 @@ def test_missing_configuration_is_rejected_without_http(monkeypatch, configurati
     setattr(env, configuration, " \t ")
     calls = install_fetch(monkeypatch, [])
     with pytest.raises(store.NotionScheduleError, match="notion_schedule_missing_configuration"):
-        asyncio.run(store.list_schedule_requests(env, 2))
+        asyncio.run(store.list_schedule_pages(env, 2))
     assert calls == []
 
 
 @pytest.mark.parametrize("operation", ["list", "read"])
-def test_foreign_database_response_is_rejected_before_status_write(monkeypatch, operation):
+def test_foreign_database_response_is_rejected(monkeypatch, operation):
     foreign = page()
     foreign["parent"]["database_id"] = "another-database"
     reply = {"results": [foreign], "has_more": False} if operation == "list" else foreign
-    calls = install_fetch(monkeypatch, [response(reply)])
+    install_fetch(monkeypatch, [response(reply)])
 
     with pytest.raises(store.NotionScheduleError, match="notion_schedule_scope_invalid"):
         if operation == "list":
-            asyncio.run(store.list_schedule_requests(environment(), 2))
+            asyncio.run(store.list_schedule_pages(environment(), 2))
         else:
-            asyncio.run(store.read_schedule_request(environment(), "page-one"))
-    assert len(calls) == 1 and calls[0][1] != "PATCH"
+            asyncio.run(store.read_schedule_page(environment(), "page-one"))
 
 
 def test_read_allows_archived_internal_page_and_database_uuid_notation(monkeypatch):
     archived = page(archived=True)
     archived["parent"]["database_id"] = "01234567-89AB-CDEF-0123-456789ABCDEF"
     install_fetch(monkeypatch, [response(archived)])
-    assert asyncio.run(store.read_schedule_request(environment(), "page-one")) == archived
+    assert asyncio.run(store.read_schedule_page(environment(), "page-one")) == archived
 
 
 def test_read_missing_page_returns_none(monkeypatch):
     install_fetch(monkeypatch, [Response("private response text", status=404)])
-    assert asyncio.run(store.read_schedule_request(environment(), "page-one")) is None
+    assert asyncio.run(store.read_schedule_page(environment(), "page-one")) is None
 
 
 def test_read_rejects_a_different_page_id(monkeypatch):
     install_fetch(monkeypatch, [response(page("different-page"))])
     with pytest.raises(store.NotionScheduleError, match="notion_schedule_page_invalid"):
-        asyncio.run(store.read_schedule_request(environment(), "page-one"))
-
-
-@pytest.mark.parametrize("status", [store.PENDING, store.IN_PROGRESS, store.DONE, store.CONFLICT, store.FAILED])
-def test_status_update_changes_only_the_status_property(monkeypatch, status):
-    verified = page()
-    calls = install_fetch(monkeypatch, [response(verified), response(page(status=status))])
-    assert asyncio.run(store.read_schedule_request(environment(), "page-one")) == verified
-
-    asyncio.run(store.set_schedule_request_status(environment(), "page-one", status))
-
-    url, method, body, _ = calls[-1]
-    assert url == "https://api.notion.com/v1/pages/page-one"
-    assert method == "PATCH"
-    assert body == {"properties": {store.REQUEST_STATUS: {"status": {"name": status}}}}
-
-
-def test_unknown_status_is_rejected_without_http(monkeypatch):
-    calls = install_fetch(monkeypatch, [])
-    with pytest.raises(store.NotionScheduleError, match="notion_schedule_status_invalid"):
-        asyncio.run(store.set_schedule_request_status(environment(), "page-one", "unknown"))
-    assert calls == []
+        asyncio.run(store.read_schedule_page(environment(), "page-one"))
 
 
 @pytest.mark.parametrize("reply", [
@@ -153,47 +130,84 @@ def test_unknown_status_is_rejected_without_http(monkeypatch):
 def test_api_and_transport_errors_use_fixed_messages(monkeypatch, reply):
     install_fetch(monkeypatch, [reply])
     with pytest.raises(store.NotionScheduleError) as raised:
-        asyncio.run(store.read_schedule_request(environment(), "page-one"))
+        asyncio.run(store.read_schedule_page(environment(), "page-one"))
     assert str(raised.value).startswith("notion_schedule_")
     assert "private" not in str(raised.value)
 
 
-@pytest.mark.parametrize("data", [{}, {"results": None}, {"results": [{}]}, {"results": [], "has_more": "yes"}])
-def test_invalid_query_response_is_not_a_successful_empty_scan(monkeypatch, data):
+@pytest.mark.parametrize("data", [
+    {},
+    {"results": None},
+    {"results": [{}], "has_more": False},
+    {"results": [], "has_more": "yes"},
+    {"results": [], "has_more": True},
+    {"results": [], "has_more": True, "next_cursor": "current"},
+    {"results": [], "has_more": False, "next_cursor": "extra"},
+    {"results": [page("one"), page("two"), page("three")], "has_more": False},
+])
+def test_invalid_query_response_cannot_advance_the_scan(monkeypatch, data):
     install_fetch(monkeypatch, [response(data)])
     with pytest.raises(store.NotionScheduleError):
-        asyncio.run(store.list_schedule_requests(environment(), 2))
+        asyncio.run(store.list_schedule_pages(environment(), 2, "current"))
 
 
-def test_extractors_preserve_notion_dates_and_custom_confirmed_property():
+def test_schedule_extractor_reads_custom_property_without_mutating_notion_data():
     env = environment()
     source = page()
-    original = deepcopy(source)
-    requested = store.schedule_request_date(source)
-    assert requested == source["properties"][store.REQUEST_DATE]["date"]
-    assert store.schedule_request_status(source) == store.PENDING
     assert store.schedule_confirmed_date(env, source) == {"start": "2099-01-01", "end": "2099-01-02"}
-    env.NOTION_PROP_DATE = "確定日時"
-    source["properties"]["確定日時"] = {"date": {"start": "2099-02-01"}}
-    assert store.schedule_confirmed_date(env, source) == {"start": "2099-02-01"}
-    assert requested is not None
-    requested["start"] = "changed-by-caller"
-    assert source["properties"][store.REQUEST_DATE] == original["properties"][store.REQUEST_DATE]
+
+    env.NOTION_PROP_DATE = "予定日時"
+    source["properties"]["予定日時"] = {"date": {"start": "2099-02-01"}}
+    custom_date = store.schedule_confirmed_date(env, source)
+    assert custom_date == {"start": "2099-02-01"}
+    assert custom_date is not None
+    custom_date["start"] = "changed-by-caller"
+    assert source["properties"]["予定日時"]["date"]["start"] == "2099-02-01"
 
 
-def test_missing_or_empty_properties_are_not_requests():
-    empty = {"properties": {}}
-    assert store.schedule_request_date(empty) is None
-    assert store.schedule_request_status(empty) == ""
-    assert store.schedule_confirmed_date(environment(), empty) is None
-    empty["properties"] = {store.REQUEST_DATE: {"date": None}, store.REQUEST_STATUS: {"status": None}}
-    assert store.schedule_request_date(empty) is None
-    assert store.schedule_request_status(empty) == ""
+def test_missing_or_empty_date_properties_return_none():
+    assert store.schedule_confirmed_date(environment(), {"properties": {}}) is None
+    assert store.schedule_confirmed_date(environment(), {"properties": {"日時": {"date": None}}}) is None
 
 
 @pytest.mark.parametrize("value", [{"type": "rich_text", "rich_text": []}, {"date": []}, {"date": {"start": 10}}])
 def test_invalid_date_property_raises_fixed_error(value):
     source = page()
-    source["properties"][store.REQUEST_DATE] = value
+    source["properties"]["日時"] = value
     with pytest.raises(store.NotionScheduleError, match="notion_schedule_property_invalid"):
-        store.schedule_request_date(source)
+        store.schedule_confirmed_date(environment(), source)
+
+
+class MemoryState:
+    def __init__(self):
+        self.values = {}
+
+    async def get_json(self, key):
+        return self.values.get(key)
+
+    async def put_json_if_changed(self, key, value):
+        self.values[key] = value
+
+
+def test_baseline_uses_canonical_page_key_and_calendar_event_identity():
+    env = environment()
+    state = MemoryState()
+    asyncio.run(store.save_schedule_baseline(env, state, "PAGE-ONE", "event-one", SCHEDULE))
+
+    assert state.values == {"sync:notion_schedule_baseline:pageone": {
+        "calendar_id": "calendar-one", "event_id": "event-one", "schedule": SCHEDULE,
+    }}
+    assert asyncio.run(store.read_schedule_baseline(env, state, "page-one", "event-one")) == SCHEDULE
+    assert asyncio.run(store.read_schedule_baseline(env, state, "page-one", "event-two")) is None
+
+    env.GOOGLE_CALENDAR_ID = "calendar-two"
+    assert asyncio.run(store.read_schedule_baseline(env, state, "page-one", "event-one")) is None
+
+
+@pytest.mark.parametrize("saved_value", [None, [], {"schedule": SCHEDULE}, {
+    "calendar_id": "calendar-one", "event_id": "event-one", "schedule": {"start": {"date": "invalid"}},
+}])
+def test_corrupt_baseline_is_treated_as_uninitialized(saved_value):
+    state = MemoryState()
+    state.values[store.schedule_baseline_key("page-one")] = saved_value
+    assert asyncio.run(store.read_schedule_baseline(environment(), state, "page-one", "event-one")) is None

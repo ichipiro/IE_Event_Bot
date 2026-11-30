@@ -17,9 +17,9 @@ from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_recurring import RECURRING_STATE_KEY
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
 from notion_schedule_store import (
-    IN_PROGRESS, NotionScheduleError, read_schedule_request, schedule_request_date,
-    schedule_request_key, schedule_request_status,
+    NotionScheduleError, read_schedule_baseline, schedule_confirmed_date, schedule_notice_key,
 )
+from state import StateStore
 
 _DISCORD_GET_ATTEMPTS = 4
 _DISCORD_MAX_RETRY_DELAY = 10.0
@@ -253,25 +253,32 @@ async def _google_recurring_sources(env, state) -> tuple[dict[str, str], dict[st
     return selected, known
 
 
-async def _notion_requested_sources(env, state, events: dict, previous: dict, selected: dict) -> set[str]:
-    """反映中の単発申請が、希望どおりDiscordへ投影された場合だけを返す。"""
-    if (_env_text(env, "NOTION_SCHEDULE_REQUESTS_ENABLED").lower() not in ("1", "true", "yes", "on")
-            or not state.enabled()):
-        return set()
-    changed = {event_id for event_id, event in events.items() if event_id not in selected
-               and _snapshot_schedule(previous.get(event_id)) is not None
-               and _event_schedule(event) is not None
-               and _snapshot_schedule(previous.get(event_id)) != _event_schedule(event)}
+def _notion_date_sync_enabled(env) -> bool:
+    return _env_text(env, "NOTION_SCHEDULE_REQUESTS_ENABLED").lower() in ("1", "true", "yes", "on")
+
+
+async def _notion_notice_sources(env, state, events: dict, previous: dict, selected: dict) -> dict[str, str]:
+    """Notionから変更した単発予定がDiscordへ反映された時点で通知する。"""
+    if not _notion_date_sync_enabled(env) or not state.enabled():
+        return {}
+    changed = {}
+    for event_id, event in events.items():
+        if event_id in selected:
+            continue
+        old_schedule = _snapshot_schedule(previous.get(event_id))
+        new_schedule = _event_schedule(event)
+        if old_schedule is not None and new_schedule is not None and old_schedule != new_schedule:
+            changed[event_id] = new_schedule
     if not changed:
-        return set()
+        return {}
     calendar_id = _env_text(env, "GOOGLE_CALENDAR_ID")
     if not calendar_id:
-        return set()
+        return {}
     discord_mapping = await state.get_gcal_discord_map()
     internal_mapping = (await state.get_gcal_notion_map()).get("internal", {})
     if not isinstance(internal_mapping, dict):
         raise NotionScheduleError("notion_schedule_mapping_invalid")
-    requested = set()
+    notices = {}
     for google_id, discord_id in discord_mapping.items():
         if (not isinstance(google_id, str) or not google_id
                 or not isinstance(discord_id, str) or discord_id not in changed):
@@ -279,35 +286,51 @@ async def _notion_requested_sources(env, state, events: dict, previous: dict, se
         page_id = internal_mapping.get(google_id)
         if not isinstance(page_id, str) or not page_id:
             continue
-        page = await read_schedule_request(env, page_id)
-        if (page is None or page.get("archived") or page.get("in_trash")
-                or schedule_request_status(page) != IN_PROGRESS):
-            continue
-        # 受付状態だけが先に見えた場合、旧snapshotを維持して通知判定を再試行する。
-        receipt = await state.get_json(schedule_request_key(page_id))
-        if receipt is None:
-            raise NotionScheduleError("notion_schedule_receipt_pending")
-        if (not isinstance(receipt, dict) or "series_id" not in receipt or receipt["series_id"] is not None
-                or receipt.get("calendar_id") != calendar_id or receipt.get("event_id") != google_id
-                or not isinstance(receipt.get("baseline"), dict)):
-            continue
-        raw_desired = receipt.get("desired")
-        if not isinstance(raw_desired, dict):
+        key = schedule_notice_key(page_id)
+        notice = await state.get_json(key)
+        if (not isinstance(notice, dict) or notice.get("calendar_id") != calendar_id
+                or notice.get("event_id") != google_id or not isinstance(notice.get("schedule"), dict)):
             continue
         try:
-            desired = google_schedule(raw_desired)
-            current_request = requested_schedule(schedule_request_date(page))
+            schedule = google_schedule(notice["schedule"])
         except ScheduleValueError:
             continue
-        if desired != current_request:
-            raise NotionScheduleError("notion_schedule_receipt_pending")
-        start, end = _parse_google_event_times(desired)
-        if start is None or end is None:
-            continue
-        projected = {"scheduled_start_time": start.isoformat(), "scheduled_end_time": end.isoformat()}
-        if _event_schedule(events[discord_id]) == _event_schedule(projected):
-            requested.add(discord_id)
-    return requested
+        if changed[discord_id] == _projected_schedule(schedule):
+            notices[discord_id] = key
+    return notices
+
+
+def _projected_schedule(schedule: dict) -> list[str] | None:
+    start, end = _parse_google_event_times(schedule)
+    if start is None or end is None:
+        return None
+    return _event_schedule({"scheduled_start_time": start.isoformat(), "scheduled_end_time": end.isoformat()})
+
+
+async def _pending_notion_edit(env, page: dict, google_id: str, event: dict) -> dict | None:
+    """Discordの日時が前回同期と同じ場合は、Notionで編集中の日時を保つ。"""
+    if not _notion_date_sync_enabled(env):
+        return None
+    state = StateStore(env)
+    page_id = page.get("id")
+    if not state.enabled() or not isinstance(page_id, str) or not page_id:
+        return None
+    internal_mapping = (await state.get_gcal_notion_map()).get("internal", {})
+    mapped_page_id = internal_mapping.get(google_id) if isinstance(internal_mapping, dict) else None
+    if not isinstance(mapped_page_id, str) or _canonical_page_id(mapped_page_id) != _canonical_page_id(page_id):
+        return None
+    baseline = await read_schedule_baseline(env, state, page_id, google_id)
+    if baseline is None or _event_schedule(event) != _projected_schedule(baseline):
+        return None
+    try:
+        notion_schedule = requested_schedule(schedule_confirmed_date(env, page), end_exclusive=True)
+    except ScheduleValueError:
+        return None
+    return baseline if notion_schedule != baseline else None
+
+
+def _canonical_page_id(page_id: str) -> str:
+    return page_id.replace("-", "").lower()
 
 
 def _event_schedule(event: dict) -> list[str] | None:
@@ -1054,6 +1077,10 @@ async def _sync_discord_event_upsert(
     ):
         return False
     google_event_id = _notion_extract_rich_text(internal_page, prop_google_id) if internal_page else None
+    pending_notion_edit = (
+        await _pending_notion_edit(env, internal_page, google_event_id, event)
+        if internal_page and google_event_id else None
+    )
     if meeting and external_db and google_event_id:
         if not await _archive_meeting_pages(env, external_db, prop_google_id, google_event_id, archived_ids):
             return False
@@ -1073,7 +1100,12 @@ async def _sync_discord_event_upsert(
         )
         # 同一内容の再取得がDiscordの新しい編集を上書きしないようにする。
         private = google_payload.setdefault("extendedProperties", {}).setdefault("private", {})
-        private[DISCORD_CONTENT_HASH] = google_content_hash(google_payload)
+        if pending_notion_edit is None:
+            private[DISCORD_CONTENT_HASH] = google_content_hash(google_payload)
+        else:
+            # Googleの差分書き戻しを抑止できるのは、Googleの日時も基準と同じ場合だけ。
+            private[DISCORD_CONTENT_HASH] = google_content_hash({**google_payload, **pending_notion_edit})
+            del google_payload["start"], google_payload["end"]
         if google_event_id:
             google_ok = await _google_update_event(env, google_token, google_event_id, google_payload)
             if not google_ok:
@@ -1097,7 +1129,7 @@ async def _sync_discord_event_upsert(
                 internal_page.get("id"),
                 name=name,
                 content=description,
-                date_prop=date_prop,
+                date_prop=date_prop if pending_notion_edit is None else None,
                 message_id=event_id,
                 creator_id=creator_id,
                 event_url=event_url,
@@ -1131,7 +1163,7 @@ async def _sync_discord_event_upsert(
                 external_page.get("id"),
                 name=name,
                 content=description,
-                date_prop=date_prop,
+                date_prop=date_prop if pending_notion_edit is None else None,
                 message_id=event_id,
                 google_event_id=google_event_id,
             )
@@ -1314,9 +1346,9 @@ async def _apply_discord_event_diff(
         merged_ids.append(event_id)
 
     try:
-        notion_sources = await _notion_requested_sources(env, state, current_events, previous_snapshot, selected_google)
+        notion_sources = await _notion_notice_sources(env, state, current_events, previous_snapshot, selected_google)
     except NotionScheduleError as exc:
-        # 申請の取得に失敗した日時差分は、queueもsnapshotも進めず次回に検出し直す。
+        # 通知判定に必要な対応表が不正なら、queueとsnapshotを維持する。
         error = str(exc)
         return {
             "ok": False, "error": error, "created": len(created_ids), "updated": len(updated_ids),
@@ -1358,7 +1390,7 @@ async def _apply_discord_event_diff(
                 if event_id not in changed_ids:
                     op["op"] = "notify"
             if event_id in notion_sources:
-                # 申請はGoogleから反映済みなので、件数上限後の再開でも逆upsertしない。
+                # Googleから反映済みなので、件数上限後の再開でも逆upsertしない。
                 if notification is None:
                     continue
                 op["op"] = "notify"
@@ -1454,6 +1486,9 @@ async def _apply_discord_event_diff(
                 current_snapshot, previous_snapshot, retry_ops + remaining_ops, creation_notices=creation_notices,
             )
         )
+        # 通知の残件はqueueとsnapshotに保存したので、元の印を取り込む必要はない。
+        for key in notion_sources.values():
+            await state.put_json_if_changed(key, None)
 
     return {
         "ok": not had_error,

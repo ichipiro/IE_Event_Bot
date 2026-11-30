@@ -8,9 +8,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import {
   RUN_ID_PATTERN,
+  SCHEDULE_FEATURE_PHASES,
   createE2eMcpServer,
   isGoogleSyncRecoveryStage,
+  isScheduleFeaturesRecoveryStage,
   readAuditEntries,
+  registerE2eCalendar,
 } from "./e2e_mcp_server.mjs";
 
 
@@ -30,6 +33,7 @@ export const CLEANUP_TARGETS = Object.freeze([
   "sync_lock",
   "sync_faults",
   "google_sync",
+  "schedule_features",
   "google_discord",
   "google_notion",
   "qa_notification",
@@ -60,10 +64,13 @@ export const COMMANDS = Object.freeze([
   "deploy-and-notion-writeback-retry-smoke",
   "deploy-and-google-boundary-smoke",
   "deploy-and-google-matrix-smoke",
+  "deploy-and-schedule-features-smoke",
+  "deploy-and-schedule-features-recovery",
   "deploy-and-all-sync-smoke",
   "deploy-and-all-http-smoke",
   "deploy-and-watch-shared-smoke",
   "deploy-and-google-calendar-check",
+  "deploy-and-register-calendar",
   "deploy-and-google-sync-recovery",
   "deploy-and-discord-delta-recovery",
   "deploy-and-google-discord-smoke",
@@ -107,6 +114,9 @@ const NON_RETRYABLE_CLEANUP_ERRORS = new Set([
   "discord_state_owner_mismatch",
   "discord_kv_owner_mismatch",
   "discord_batch_owner_mismatch",
+  "schedule_features_run_mismatch",
+  "schedule_features_owner_mismatch",
+  "schedule_features_cleanup_owner_mismatch",
 ]);
 
 
@@ -132,7 +142,7 @@ function sleep(delayMs) {
 
 
 export function selectWorkflowRunId(mode, recoveryRunId = "") {
-  if (["deploy-and-discord-delta-recovery", "deploy-and-google-sync-recovery"].includes(mode)) {
+  if (["deploy-and-discord-delta-recovery", "deploy-and-google-sync-recovery", "deploy-and-schedule-features-recovery"].includes(mode)) {
     if (!RUN_ID_PATTERN.test(recoveryRunId)) {
       throw new E2eWorkflowError("recovery_run_id_invalid");
     }
@@ -533,6 +543,39 @@ export async function runGoogleSyncRecovery(callTool, runId) {
   return { ok: true, recovered: "google_sync" };
 }
 
+export async function runScheduleFeaturesRecovery(callTool, runId, options = {}) {
+  const service = "schedule_features";
+  const before = await requireTool(callTool, "read_status", { run_id: runId });
+  const owner = before.scenarios?.[service];
+  const otherDirty = (status) => Object.values(status.services ?? {}).some((item) => item.dirty) ||
+    Object.entries(status.scenarios ?? {}).some(([key, item]) => key !== service && item.dirty);
+  if (before.mode !== "e2e" || before.orchestrated_writes_enabled !== false ||
+      before.worker_version?.tag !== runId || !/^[0-9a-f]{64}$/.test(String(before.worker_version.id_sha256 ?? "")) ||
+      !owner?.present || !owner.dirty || owner.run_id !== runId ||
+      !isScheduleFeaturesRecoveryStage(owner) || otherDirty(before)) {
+    throw new E2eWorkflowError("schedule_features_recovery_owner_mismatch");
+  }
+  const deployed = await requireTool(callTool, "deploy_e2e", {
+    run_id: runId, confirmation: `deploy:ie-event-bot-e2e:${runId}`,
+    previous_version_sha256: before.worker_version.id_sha256,
+  });
+  if (!/^[0-9a-f]{64}$/.test(String(deployed.version_sha256 ?? "")) ||
+      deployed.version_sha256 === before.worker_version.id_sha256) {
+    throw new E2eWorkflowError("schedule_features_version_mismatch");
+  }
+  const cleanup = await cleanupServices(callTool, runId, [service], options.cleanup);
+  if (!cleanup.ok) { throw new E2eWorkflowError("schedule_features_recovery_failed"); }
+
+  const after = await readStatusWithRetry(callTool, runId, options.verify);
+  const clean = after.scenarios?.[service];
+  if (after.worker_version?.tag !== runId || after.worker_version.id_sha256 !== deployed.version_sha256 ||
+      !clean?.present || clean.dirty !== false || clean.run_id !== runId || clean.outcome !== "failed_clean" ||
+      clean.stage !== "cleanup" || clean.stages?.schedule_features_cleanup !== 200 || otherDirty(after)) {
+    throw new E2eWorkflowError("schedule_features_recovery_outcome_mismatch");
+  }
+  return { ok: true, recovered: service };
+}
+
 const SYNC_FAULT_CASE_COUNT = 8;
 
 async function runDiscordKvSmoke(callTool, runId, scenario, verifiedStage, options) {
@@ -657,6 +700,69 @@ export async function runGoogleCalendarCheck(callTool, runId, options = {}) {
     throw new E2eWorkflowError("google_sync_version_mismatch");
   }
   return result;
+}
+
+
+export async function runDeployAndRegisterCalendar(callTool, runId, options = {}) {
+  const deployed = await requireTool(callTool, "deploy_e2e", {
+    run_id: runId, confirmation: `deploy:ie-event-bot-e2e:${runId}`,
+  });
+  if (deployed.version_verified !== true || !/^[0-9a-f]{64}$/.test(deployed.version_sha256 ?? "")) {
+    throw new E2eWorkflowError("calendar_registration_version_unverified");
+  }
+  const result = await (options.registerImpl ?? registerE2eCalendar)(runId, deployed.version_sha256);
+  if (!result.ok) {
+    throw new E2eWorkflowError(result.error ?? "calendar_registration_failed");
+  }
+  return result;
+}
+
+
+export async function runDeployAndScheduleFeaturesSmoke(callTool, runId, options = {}) {
+  const service = "schedule_features";
+  const deployed = await requireTool(callTool, "deploy_e2e", {
+    run_id: runId, confirmation: `deploy:ie-event-bot-e2e:${runId}`,
+  });
+  if (!/^[0-9a-f]{64}$/.test(String(deployed.version_sha256 ?? ""))) {
+    throw new E2eWorkflowError("schedule_features_version_missing");
+  }
+  const preflight = await runPreflight(callTool, runId, options.preflight);
+  if (preflight.e2e_status?.scenario_routes_enabled?.[service] !== true) {
+    throw new E2eWorkflowError("schedule_features_route_disabled");
+  }
+  const versionMatches = (status) => status?.worker_version?.tag === runId &&
+    status.worker_version.id_sha256 === deployed.version_sha256;
+  if (!versionMatches(preflight.e2e_status)) {
+    throw new E2eWorkflowError("schedule_features_version_mismatch");
+  }
+
+  let primaryError = null;
+  try {
+    for (const phase of SCHEDULE_FEATURE_PHASES) {
+      const response = await requireTool(callTool, "trigger_sync", {
+        run_id: runId, scenario: service, sync_phase: phase, version_sha256: deployed.version_sha256,
+      });
+      if (response.status !== 200 || response.run_id !== runId ||
+          response.execution_status !== phase || response.dirty !== true) {
+        throw new E2eWorkflowError("schedule_features_phase_mismatch");
+      }
+    }
+  } catch (error) {
+    primaryError = error;
+  }
+  const cleanup = await cleanupServices(callTool, runId, [service], options.cleanup);
+  if (primaryError) { throw primaryError; }
+  if (!cleanup.ok) { throw new E2eWorkflowError("cleanup_run_failed"); }
+
+  const status = await readStatusWithRetry(callTool, runId, options.verify);
+  const manifest = status.scenarios?.[service];
+  if (!versionMatches(status) || !manifest?.present || manifest.dirty !== false ||
+      manifest.run_id !== runId || manifest.outcome !== "passed" || manifest.stage !== "cleanup" ||
+      [...SCHEDULE_FEATURE_PHASES, "cleanup"].some((phase) => manifest.stages?.[`schedule_features_${phase}`] !== 200) ||
+      [...Object.values(status.services ?? {}), ...Object.values(status.scenarios ?? {})].some((owner) => owner.dirty)) {
+    throw new E2eWorkflowError("schedule_features_outcome_failed");
+  }
+  return { ok: true, scenarios: [service] };
 }
 
 
@@ -1331,7 +1437,7 @@ export function touchedServicesFromAudit(entries, runId) {
       entry?.run_id === runId &&
       entry.phase === "start" &&
       (
-        (entry.tool === "cleanup_run" && entry.target === "discord_delta") ||
+        (entry.tool === "cleanup_run" && ["discord_delta", "schedule_features"].includes(entry.target)) ||
         (entry.tool === "seed_fixture" && SERVICES.includes(entry.target)) ||
         (entry.tool === "trigger_sync" && entry.sync_phase !== "inspect" &&
           [
@@ -1345,7 +1451,8 @@ export function touchedServicesFromAudit(entries, runId) {
             "discord_batch_notification",
             "sync_lock",
             "sync_faults",
-  "google_sync",
+            "google_sync",
+            "schedule_features",
             "google_discord",
             "google_notion",
           ].includes(entry.target)) ||
@@ -1497,6 +1604,7 @@ export function e2eCallOptions(name, args) {
   // deploy 300秒 + revision読戻し20回(各60秒) + 待機19回(各3秒) + 応答余裕。
   // SDK既定60秒で呼出しだけが終わり、裏でdeployが継続する状態を避ける。
   if (name === "deploy_e2e") { return { timeout: 1_620_000 }; }
+  if ([args.scenario, args.service].includes("schedule_features")) { return { timeout: 210_000 }; }
   if (args.scenario === "google_sync" || args.service === "google_sync") {
     return { timeout: 180_000 };
   }
@@ -1504,8 +1612,8 @@ export function e2eCallOptions(name, args) {
 }
 
 
-async function withE2eClient(callback) {
-  const server = createE2eMcpServer();
+async function withE2eClient(callback, options = {}) {
+  const server = createE2eMcpServer(options);
   const client = new Client({ name: "ie-event-bot-e2e-workflow", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
@@ -1543,6 +1651,13 @@ async function runCommand(command, runId) {
       await runGoogleCalendarCheck(callTool, runId);
       return;
     }
+    if (command === "deploy-and-register-calendar") {
+      const result = await runDeployAndRegisterCalendar(callTool, runId);
+      if (result.endpoint_repaired === true) {
+        console.log("calendar_discord_interactions_endpoint_repaired");
+      }
+      return;
+    }
     if (command === "deploy-and-watch-shared-smoke") {
       return await runDeployAndGoogleSyncSmoke(callTool, runId, { httpSync: true, webhookSync: true });
     }
@@ -1560,6 +1675,14 @@ async function runCommand(command, runId) {
     }
     if (command === "deploy-and-google-matrix-smoke") {
       await runDeployAndGoogleSyncSmoke(callTool, runId, { fullApply: true, matrix: true });
+      return;
+    }
+    if (command === "deploy-and-schedule-features-smoke") {
+      await runDeployAndScheduleFeaturesSmoke(callTool, runId);
+      return;
+    }
+    if (command === "deploy-and-schedule-features-recovery") {
+      await runScheduleFeaturesRecovery(callTool, runId);
       return;
     }
     if (command === "deploy-and-notion-writeback-retry-smoke") {
@@ -1697,7 +1820,7 @@ async function runCommand(command, runId) {
       return;
     }
     throw new E2eWorkflowError("command_invalid");
-  });
+  }, { keepDeployVars: command === "deploy-and-register-calendar" });
 }
 
 

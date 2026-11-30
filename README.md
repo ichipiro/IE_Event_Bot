@@ -23,6 +23,10 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 - Notion イベントページの自動アーカイブ
 - まとめ実行ジョブ（`/jobs/run-all`）
 
+### 1.4 Discord カレンダー
+
+- `/calendar` で月間の予定と日別の詳細を表示
+
 ## 2. アーキテクチャ概要
 
 主要実装は `workers/` 配下です。
@@ -47,12 +51,18 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 
 ## 3. エンドポイント一覧
 
-`GET /health` だけが認証なしで利用できます。同期、管理、ジョブ API は常に `Authorization: Bearer <INTERNAL_API_TOKEN>` を要求し、Secret が未設定でも `401` で拒否します。`POST /gcal/webhook` は別系統の `X-Goog-Channel-Token` を検証します。
+`GET /health` と、公開設定を有効にした `GET /calendar` は認証なしで利用できます。同期、管理、ジョブ API は常に `Authorization: Bearer <INTERNAL_API_TOKEN>` を要求し、Secret が未設定でも `401` で拒否します。`POST /gcal/webhook` は `X-Goog-Channel-Token`、`POST /discord/interactions` は Discord のリクエスト署名を検証します。
 
 - `GET /health`
   - ヘルス確認
 - `POST /gcal/webhook`
   - Google webhook 受信。`X-Goog-Channel-Token` を検証後、Durable Object（利用不可時は KV）で重複通知を抑止
+- `POST /discord/interactions`
+  - `/calendar` と表示中のボタン・日付メニューを処理
+- `GET /calendar`
+  - 外部公開対象の予定を表示
+- `GET /`、`GET /activity`
+  - 対象サーバーで起動中の Discord Activity に内部イベント DB の予定を表示
 - `GET|POST /sync/all` (`/gcal/sync` はエイリアス)
   - 全体同期ディスパッチ
 - `GET|POST /sync/discord-notion`
@@ -82,6 +92,49 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 現行 `workers/wrangler.jsonc` では以下です。
 
 - `SYNC_ALL_INCLUDE_DISCORD_NOTION=true`
+
+Google カレンダーから同期する繰り返し予定は、シリーズごとに次の1回を Discord と Notion に登録します。現在の回の開催最終日の翌日に、その回の開始時刻（日本時間）を迎えてから、次の同期で次回分を登録します。終日予定は翌日0時を基準にします。
+
+### 4.1 Notion からの日程変更
+
+内部イベント DB に「変更後の日時」（日付型）と「反映状態」（ステータス型）を追加し、ステータスに `反映待ち`、`反映中`、`反映済み`、`競合`、`失敗` を用意します。`NOTION_SCHEDULE_REQUESTS_ENABLED=true` で受付を有効にします。
+
+変更後の日時を入力して `反映待ち` にすると、次の全体同期で Google カレンダーの該当予定を更新します。同期済みの Google 起点の単発予定と、現在登録されている繰り返し予定の1回が対象です。「日時」には確定済みの日程が表示されます。時刻付きの予定は開始・終了時刻の両方を指定し、終日予定は開催する最終日を終了日に指定します。
+
+Discord と Notion に反映され、変更通知の処理が終わると `反映済み` になります。`競合` は Google の日時や対象回を見直してから、`失敗` は入力日時を修正してから、もう一度 `反映待ち` にします。`反映中` の申請は Worker が再試行します。日程変更で次に開催される回が入れ替わると、元の Notion ページは通常の同期でアーカイブされます。
+
+日程変更通知は Discord の元の作成通知への返信で送ります。参加表明の案内と ✅ リアクションは作成通知に付きます。元の投稿が削除された場合や、作成通知の ID がまだ保存されていない予定では、変更内容を通常のメッセージで送ります。
+
+### 4.2 Discord のカレンダー表示
+
+`/calendar 年:2026 月:11` を実行すると、Activity が有効な環境では指定月を Discord 内で直接開きます。Activity が無効な環境では、実行した本人に月間カレンダーと日付メニューを表示します。指定範囲は年が1900〜9998、月が1〜12です。年・月を省略した場合は現在年・現在月を使います。前月・今月・翌月への切り替えと更新ができ、予定がある日を選ぶと件名、日時、場所、紐付いている Discord イベントへのリンクを確認できます。「予定なし」と取得エラーは別々に表示します。
+
+通常の表示元は Notion の内部イベント DB（`NOTION_EVENT_INTERNAL_ID`）です。E2E では `NOTION_DISCORD_CALENDAR_ID` に指定した手動テスト用 DB を `/calendar` と Activity で共通して読み取ります。定例会を含む予定は、参照先の「日時」に反映された時点で表示に反映されます。
+
+1. 対象サーバーに Bot をインストールします。アプリのインストールには `applications.commands` スコープが必要で、`bot` スコープに含まれます。[Discord のコマンド認可](https://docs.discord.com/developers/interactions/application-commands#authorizing-your-application)
+2. Discord Developer Portal の **General Information** で確認した **Public Key** を、対象 Worker のデプロイ設定で `DISCORD_APPLICATION_PUBLIC_KEY` に設定します。Worker は既存の `DISCORD_GUILD_ID` を対象サーバーに使います。公開キーが空の場合は受付が無効です。[Discord のアプリ設定](https://docs.discord.com/developers/quick-start/getting-started)
+3. Worker 反映後、同じ Discord アプリの **Interactions Endpoint URL** を `https://<worker-domain>/discord/interactions` に設定します。[Discord のエンドポイント設定](https://docs.discord.com/developers/interactions/overview#setting-up-an-endpoint)
+4. E2E の登録は、GitHub Actions の **E2E Staging** で `deploy-and-register-calendar` を手動実行します。E2E Worker の `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、指定サーバーの `/calendar` を新規登録または更新します。`wrangler.e2e.jsonc` の `vars` にないダッシュボード設定はデプロイ時に保持します。[Discord のサーバー限定コマンド登録](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command)
+
+   端末から登録する場合は、実行環境に `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を設定してリポジトリルートで次のコマンドを実行します。
+
+   ```bash
+   node tools/register_discord_calendar.mjs
+   ```
+
+### 4.3 カレンダーの専用画面
+
+`https://<worker-domain>/calendar` からログインなしで月間カレンダーを開けます。Activity を設定していない場合、Discord の `/calendar` にある「カレンダーを開く」からもアクセスできます。日付を押すと、Notion の外部公開用データベースにあるその日の予定を表示します。
+
+対象 Worker の `DISCORD_CALENDAR_ORIGIN` に配信先の HTTPS オリジン、`NOTION_EVENT_ID` に外部公開用データベース ID を設定します。読み取りには既存の `NOTION_TOKEN` を使います。表示するのは外部公開用データベースの件名・日時・場所です。定例会の閲覧には Discord 内の `/calendar` を使います。
+
+### 4.4 Discord Activity のカレンダー
+
+`/calendar` を実行すると、Discord アプリ内でカレンダーが直接開きます。7列のカレンダー上で日付を押すと、コマンドと同じ Notion DB の予定を表示します。Worker は Discord API で対象サーバーの起動中の Activity を照合します。起動時は、照合したチャンネルで直近のコマンドが指定した年月を使います。
+
+1. Discord Developer Portal で、`/calendar` と同じアプリの **Enable Activities** を有効にします。[起動と URL Mapping](https://docs.discord.com/developers/activities/building-an-activity#step-4-running-your-app-in-discord)
+2. **URL Mappings** でプレフィックス `/` のターゲットに Worker のホスト名を指定します。
+3. Worker に `DISCORD_CALENDAR_ACTIVITY_ENABLED=true`、`DISCORD_APPLICATION_ID`、`DISCORD_GUILD_ID` と、同じアプリの Bot トークン `DISCORD_TOKEN` を設定します。予定の取得には既存の `NOTION_TOKEN` を使います。E2E の手動テスト用 DB にもこの Notion インテグレーションの読み取り権限が必要です。[Activity インスタンスの確認](https://docs.discord.com/developers/activities/development-guides/multiplayer-experience#using-the-activity-instance-api)
 
 ## 5. Cron 実行
 
@@ -156,6 +209,8 @@ Google 認証ソースの優先順:
 - `GCAL_DEDUPE_TTL_SECONDS`: Google webhook 重複抑止レコードの保持秒数
 - `SYNC_DO_LOCK_ENABLED`: Durable Object ロックによる同時実行抑止を有効化
 - `SYNC_DO_LOCK_TTL_SECONDS`: ロック有効時間（秒）
+- `GOOGLE_RECURRING_NEXT_ONLY`: Google の繰り返し予定をシリーズごとに次の1回ずつ同期する。通常 Worker の設定では有効
+- `NOTION_SCHEDULE_REQUESTS_ENABLED`: 内部 DB から Google 予定の日程変更を受け付ける。初期値は `false`。内部 DB の列・選択肢、Discord 同期、KV と Durable Object の排他が必要。繰り返し予定の受付には `GOOGLE_RECURRING_NEXT_ONLY` も必要
 
 ### 7.4 Cron / watch / ジョブ
 - `CRON_ENABLE_SYNC`: cron で `/sync/all` 相当を実行するか
@@ -202,6 +257,11 @@ Google 認証ソースの優先順:
 - `EVENT_CREATE_ROLE_ID`: イベント作成通知時にメンションするロール ID
 - `REMINDER_CHANNEL_ID`: 前日リマインド送信先チャンネル ID
 - `REMINDER_ROLE_ID`: リマインド時にメンションするロール ID
+- `REGULAR_MEETING_CHANNEL_ID`: 名前に「定例会」を含む Discord イベントの通知先チャンネル ID
+
+`REGULAR_MEETING_CHANNEL_ID` を設定すると、定例会の両通知はこのチャンネルを優先します。未設定・空文字・空白のみの場合は、作成通知は `EVENT_CREATE_CHANNEL_ID`、前日リマインドは `REMINDER_CHANNEL_ID` を使います。メンションするロールは、それぞれ既存の `EVENT_CREATE_ROLE_ID`、`REMINDER_ROLE_ID` を使います。
+
+作成通知は設定後に新規検知したイベントが対象です。保存済みスナップショットにある既存イベントへは遡って送信しません。
 
 ## 8. Notion DB 想定スキーマ
 

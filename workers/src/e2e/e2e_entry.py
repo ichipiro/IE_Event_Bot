@@ -280,6 +280,17 @@ def _worker_version_summary(env) -> dict:
     }
 
 
+def _matches_worker_version(env, request, run_id: str) -> bool:
+    worker_version = _worker_version_summary(env)
+    version_id = str(request.headers.get("X-E2E-Version-ID-SHA256") or "")
+    return (
+        request.headers.get("X-E2E-Version-Tag") == run_id
+        and worker_version.get("tag") == run_id
+        and _FINGERPRINT_PATTERN.fullmatch(version_id) is not None
+        and worker_version.get("id_sha256") == version_id
+    )
+
+
 def _watch_summary(value) -> dict:
     if not isinstance(value, dict):
         return {"present": False}
@@ -431,6 +442,42 @@ class Default(ApplicationDefault):
     async def fetch(self, request):
         path = urlparse(request.url).path
         method = str(request.method or "GET").upper()
+        if path == "/admin/e2e/calendar/register":
+            from e2e.e2e_calendar_registration import register_calendar
+
+            if not self._authorized(request):
+                return Response("unauthorized", status=401)
+            if method != "POST":
+                return _json_response({"ok": False, "error": "method_not_allowed"}, status=405)
+            run_id = _request_run_id(request)
+            if not run_id:
+                return _json_response({"ok": False, "error": "invalid_run_id"}, status=400)
+            if not _matches_worker_version(self.env, request, run_id):
+                return _json_response({"ok": False, "error": "worker_version_mismatch"}, status=409)
+            result, status = await register_calendar(self.env, run_id, request.url)
+            return _json_response(result, status=status)
+        if path.startswith("/admin/e2e/schedule-features/"):
+            from e2e.e2e_schedule_features import PHASES, run_schedule_features
+
+            phase = path.removeprefix("/admin/e2e/schedule-features/")
+            if (phase not in PHASES
+                    or str(getattr(self.env, "E2E_SCHEDULE_FEATURES_ENABLED", "false")).lower() != "true"):
+                return _json_response({"ok": False, "error": "not_found"}, status=404)
+            if not self._authorized(request):
+                return Response("unauthorized", status=401)
+            if method != "POST":
+                return _json_response({"ok": False, "error": "method_not_allowed"}, status=405)
+            run_id = _request_run_id(request)
+            if not run_id:
+                return _json_response({"ok": False, "error": "invalid_run_id"}, status=400)
+            if phase != "cleanup" and not _matches_worker_version(self.env, request, run_id):
+                return _json_response({"ok": False, "error": "worker_version_mismatch"}, status=409)
+            try:
+                result = await run_schedule_features(self.env, run_id, phase, self._run_sync_dispatch)
+            except Exception:
+                result = {"ok": False, "error": "schedule_features_probe_failed", "dirty": True,
+                          "stage": phase, "run_id": run_id}
+            return _json_response(result, status=200 if result.get("ok") else 409)
         if path == "/gcal/webhook":
             delivery_enabled = _e2e_google_webhook_delivery_enabled(self.env)
             change_enabled = _e2e_google_webhook_change_enabled(self.env)
@@ -634,6 +681,7 @@ class Default(ApplicationDefault):
                     "notion": await state.get_e2e_manifest(NOTION_CRUD_MANIFEST_SERVICE),
                 }
                 scenario_manifests = {
+                    "schedule_features": await state.get_e2e_manifest("schedule_features"),
                     "sync_lock": await state.get_e2e_manifest("sync_lock"),
                     "sync_faults": await state.get_e2e_manifest("sync_faults"),
                     "google_sync": await state.get_e2e_manifest("google_sync"),
@@ -716,6 +764,7 @@ class Default(ApplicationDefault):
                         "notion": _e2e_notion_crud_enabled(self.env),
                     },
                     "scenario_routes_enabled": {
+                        "schedule_features": str(getattr(self.env, "E2E_SCHEDULE_FEATURES_ENABLED", "false")).lower() == "true",
                         "discord_state": bool(str(getattr(self.env, "E2E_STATE_SCOPE", "") or "").strip()),
                         "discord_google": _e2e_discord_google_sync_enabled(self.env),
                         "google_discord": _e2e_google_discord_sync_enabled(self.env),
@@ -749,6 +798,7 @@ class Default(ApplicationDefault):
                     "scenarios": {
                         scenario: _manifest_summary(scenario_manifests.get(scenario))
                         for scenario in (
+                            "schedule_features",
                             "discord_state",
                             "discord_kv",
                             "discord_batch",

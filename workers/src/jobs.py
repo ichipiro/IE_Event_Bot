@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 from workers import fetch as _runtime_fetch
+from event_notifications import event_notification_channel
 from state import JobStateWriteError
 
 
@@ -439,8 +440,9 @@ async def _run_reminder_events(
 ):
     """取得済みDiscordイベントへ前日判定と重複抑止を適用する。"""
     channel_id = str(getattr(env, "REMINDER_CHANNEL_ID", "") or "").strip()
+    meeting_channel_id = _env_text(env, "REGULAR_MEETING_CHANNEL_ID")
     role_id = str(getattr(env, "REMINDER_ROLE_ID", "") or "").strip()
-    if not channel_id or not role_id:
+    if not (channel_id or meeting_channel_id) or not role_id:
         if return_detail:
             return {
                 "ok": True,
@@ -486,6 +488,9 @@ async def _run_reminder_events(
         if event_id in cache:
             continue
 
+        channel_id = event_notification_channel(env, event, "REMINDER_CHANNEL_ID")
+        if not channel_id:
+            continue
         event_url = _discord_event_url(env, event_id) or ""
         event_name = str((event or {}).get("name") or "(タイトルなし)").strip() or "(タイトルなし)"
         location = _event_location(event) or "(場所未設定)"
@@ -540,8 +545,9 @@ async def run_day_before_reminder_job(env, state, return_detail: bool = False):
     通知済みIDを reminder_cache に保存して重複送信を防ぐ。
     """
     channel_id = str(getattr(env, "REMINDER_CHANNEL_ID", "") or "").strip()
+    meeting_channel_id = _env_text(env, "REGULAR_MEETING_CHANNEL_ID")
     role_id = str(getattr(env, "REMINDER_ROLE_ID", "") or "").strip()
-    if not channel_id or not role_id:
+    if not (channel_id or meeting_channel_id) or not role_id:
         if return_detail:
             return {
                 "ok": True,

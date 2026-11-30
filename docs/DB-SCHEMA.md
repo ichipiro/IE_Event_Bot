@@ -26,6 +26,10 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 
 `NOTION_EVENT_INTERNAL_ID` は内部向けデータベースを示す。`NOTION_EVENT_ID` が設定されている場合は、外部向けデータベースも同期対象になる。
 
+名前に「定例会」を含むイベントは、Discord と Google カレンダーのどちらが同期元でも外部向けデータベースへの登録・更新から除外する。同期対象になった定例会に対応する公開ページがあればアーカイブする。変更のない予定まで調べる一括処理は行わない。
+
+日程変更の受付を有効にする場合、内部向け DB に「変更後の日時」（`date`）と「反映状態」（`status`）を追加する。反映状態は `反映待ち`、`反映中`、`反映済み`、`競合`、`失敗` を使う。「日時」は Google から反映した確定値として使う。Worker は内部ページと同期済みの単発予定、または選出中の繰り返し予定の対応を保存済みの対応表で照合する。
+
 プロパティ名は `NOTION_PROP_*` 環境変数で上書きできる。スキーマ変更時は、作成、更新、検索、削除の全経路で同じプロパティ名を使うことを確認する。
 
 ## Notion Q&A データベース
@@ -41,6 +45,8 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 | キー | 値の概略 | 用途 |
 | --- | --- | --- |
 | `sync:updated_min` | RFC3339 文字列 | Google 差分取得カーソル |
+| `sync:google_recurring` | Calendar ID とシリーズごとの選出状態 | 選出中の回・確定済みの日程・開催最終日の翌日の開始時刻（日本時間、終日予定は0時） |
+| `sync:notion_schedule_request:<page_id>` | Calendar ID、予定 ID、シリーズ ID（単発は `null`）、受付時の日程、希望日程 | `反映中` の申請を再開するための記録 |
 | `sync:last_epoch` | Epoch 秒 | Durable Object がない場合の最終同期時刻 |
 | `map:gcal_discord` | JSON 対応表 | Google と Discord の ID 対応 |
 | `map:gcal_notion` | JSON 対応表 | Google と Notion 内部・外部ページの対応 |
@@ -61,7 +67,13 @@ KV の JSON は安定した文字列表現で保存し、同じ内容の不要�
 
 Google予定のprivate属性 `ie_discord_content_hash` は、最後にDiscordへ反映した内容の指紋を保持する。Google側への指紋更新が失敗した場合は、`sync:google_apply_queue` の当該予定に内部項目 `_ie_discord_ack_pending` としてDiscordへ適用済みの指紋を保持し、同じ内容は再適用せず指紋更新だけを再試行する。待機中に届いた別内容・取消・取消解除はqueue内の内容より優先する。後続の適用が失敗しても、最後に適用した指紋を保持して復元編集を判定し、完了時に内部項目を取り除く。
 
+繰り返し予定の選出状態は、適用できなかった回を `sync:google_apply_queue` に保存した後に更新する。開催後に残る旧回の履歴や、切替前に登録済みの将来回は自動で一括削除しない。
+
+Notion の申請は通常の同期ロック内で処理する。希望日程の書込み前に、確定済みの日程と変更対象を記録して `反映中` にする。Google の現在の日程と受付時の日程を比較し、GET で取得した ETag による条件付き更新を使う。Google がすでに希望日程になっている場合は Google への書込みを省く。通常同期が成功し、Notion の確定日時が希望日程に一致した場合に `反映済み` にする。
+
 `sync:discord_notion_queue` の各要素は `id` と `op`（`upsert` / `delete` / `notify`）を持つ。新規イベントの通知が未完了なら `notification: {channel_id, message_id?}` を付加する。`message_id` は投稿結果を取得した後だけ記録し、リアクションの再試行に使う。同期未完了は `upsert`、同期成功後の通知未完了は `notify` として保存する。完了後はqueueから取り除く。通知なしの従来の `upsert` / `delete` 要素も読み込めるが、旧queueに失われた通知の要否は復元できない。旧実装は `notify` を理解しないため、保留通知がある状態での旧版への切戻しは再同期・通知消失の可能性がある。
+
+作成通知の投稿後は、元のチャンネルとメッセージの ID を `discord:snapshot` のイベントごとの `_creation_notice` に保存する。この情報を除いた指紋でイベントの差分を判定する。日程変更通知は元の作成通知へ返信し、返信先の ID が確定した未送信の通知は `reply_to` として保持する。未投稿の変更通知は最新の日程だけを残し、投稿が成功した時点で完了とする。
 
 旧E2E実装の `e2e:google_calendar_crud`、`e2e:discord_crud`、`e2e:notion_crud` がKVに残っている場合、新しいE2E probeは外部操作前に停止する。値を応答へ出さず、既存資源のcleanup状態を人が確認して旧キーを処理するまで自動移行しない。
 

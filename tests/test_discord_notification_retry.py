@@ -25,7 +25,7 @@ def prepare(monkeypatch, *, count=1, limit=5):
     )
     events = [{"id": f"event-{index}", "name": f"イベント{index}", "status": 1}
               for index in range(count)]
-    calls = {"upsert": [], "delete": [], "post": [], "reaction": []}
+    calls = {"upsert": [], "delete": [], "post": [], "post_channels": [], "reaction": []}
     failures = {"upsert": 0, "post": 0, "reaction": 0}
 
     def succeeds(operation):
@@ -46,12 +46,17 @@ def prepare(monkeypatch, *, count=1, limit=5):
         return True
 
     async def discord_api(_env, method, path, payload=None):
-        if method == "POST" and path == "/channels/channel/messages":
+        if method == "POST" and path in (
+            "/channels/channel/messages", "/channels/meeting-channel/messages",
+        ):
             calls["post"].append(deepcopy(payload))
+            calls["post_channels"].append(path.split("/")[2])
             if succeeds("post"):
                 return {"id": f"message-{len(calls['post'])}"}, 200
             return None, 500
-        if method == "PUT" and path.startswith("/channels/channel/messages/"):
+        if method == "PUT" and path.startswith((
+            "/channels/channel/messages/", "/channels/meeting-channel/messages/",
+        )):
             calls["reaction"].append(path)
             return None, 204 if succeeds("reaction") else 500
         raise AssertionError((method, path))
@@ -228,3 +233,113 @@ def test_invalid_notification_state_stops_before_external_writes(monkeypatch, no
         poll(env)
     assert all(not values for values in calls.values())
     assert run(StateStore(env).get_json(QUEUE)) == queue
+
+
+def test_meeting_creation_channel_survives_limit_and_keeps_normal_route(monkeypatch):
+    env, events, calls, failures = prepare(monkeypatch, count=2, limit=1)
+    env.REGULAR_MEETING_CHANNEL_ID = " meeting-channel "
+    events[1]["name"] = "11月の定例会（オンライン）"
+
+    assert poll(env)["pending_changes"] == 1
+    assert run(StateStore(env).get_json(QUEUE)) == [{
+        "id": "event-1", "op": "upsert",
+        "notification": {"channel_id": "meeting-channel"},
+    }]
+    assert poll(env)["pending_changes"] == 0
+    assert calls["post_channels"] == ["channel", "meeting-channel"]
+    assert "11月の定例会" in calls["post"][1]["content"]
+    assert "<@&role>" in calls["post"][1]["content"]
+    assert calls["post"][1]["allowed_mentions"] == {
+        "parse": [], "roles": ["role"], "replied_user": False,
+    }
+    assert calls["reaction"][1].startswith("/channels/meeting-channel/messages/")
+    assert poll(env)["processed_changes"] == 0
+    assert len(calls["post"]) == 2
+
+
+def test_meeting_creation_works_with_only_meeting_channel(monkeypatch):
+    env, events, calls, failures = prepare(monkeypatch, count=2)
+    env.EVENT_CREATE_CHANNEL_ID = ""
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    events[1]["name"] = "定例会"
+
+    assert poll(env)["ok"] is True
+    assert calls["post_channels"] == ["meeting-channel"]
+    assert calls["upsert"] == ["event-0", "event-1"]
+
+
+@pytest.mark.parametrize("channel", [None, "", " \t "])
+def test_unset_meeting_channel_uses_normal_creation_channel(monkeypatch, channel):
+    env, events, calls, failures = prepare(monkeypatch)
+    env.REGULAR_MEETING_CHANNEL_ID = channel
+    events[0]["name"] = "定例会"
+
+    assert poll(env)["ok"] is True
+    assert calls["post_channels"] == ["channel"]
+
+
+@pytest.mark.parametrize("failure", ["upsert", "post", "reaction"])
+def test_meeting_creation_retries_on_same_channel(monkeypatch, failure):
+    env, events, calls, failures = prepare(monkeypatch)
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    events[0]["name"] = "定例会"
+    failures[failure] = 1
+
+    assert poll(env)["pending_changes"] == 1
+    assert poll(env)["pending_changes"] == 0
+    assert calls["post_channels"] == ["meeting-channel"] * (2 if failure == "post" else 1)
+    assert calls["upsert"] == ["event-0"] * (2 if failure == "upsert" else 1)
+    if failure == "reaction":
+        assert len(calls["reaction"]) == 2
+        assert calls["reaction"][0] == calls["reaction"][1]
+
+
+@pytest.mark.parametrize("channel", ["", "different-channel"])
+def test_changed_meeting_channel_keeps_pending_delivery_without_retargeting(monkeypatch, channel):
+    env, events, calls, failures = prepare(monkeypatch)
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    events[0]["name"] = "定例会"
+    failures["reaction"] = 1
+    assert poll(env)["pending_changes"] == 1
+    saved_calls = deepcopy(calls)
+    saved_queue = run(StateStore(env).get_json(QUEUE))
+
+    env.REGULAR_MEETING_CHANNEL_ID = channel
+    result = poll(env)
+    assert result["ok"] is False and result["pending_changes"] == 1
+    assert calls == saved_calls
+    assert run(StateStore(env).get_json(QUEUE)) == saved_queue
+
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    assert poll(env)["pending_changes"] == 0
+
+
+def test_meeting_channel_does_not_send_creation_notice_for_existing_event(monkeypatch):
+    env, events, calls, failures = prepare(monkeypatch)
+    env.EVENT_CREATE_CHANNEL_ID = ""
+    events[0]["name"] = "定例会"
+    assert poll(env)["ok"] is True
+
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    assert poll(env)["processed_changes"] == 0
+    assert not calls["post"]
+
+
+@pytest.mark.parametrize("failure", ["post", "reaction"])
+@pytest.mark.parametrize("initial_meeting", [False, True])
+def test_pending_notice_keeps_channel_when_name_changes_classification(monkeypatch, failure, initial_meeting):
+    env, events, calls, failures = prepare(monkeypatch)
+    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    events[0]["name"] = "定例会" if initial_meeting else "交流会"
+    failures[failure] = 1
+    assert poll(env)["pending_changes"] == 1
+
+    events[0]["name"] = "交流会" if initial_meeting else "定例会"
+    assert poll(env)["pending_changes"] == 0
+    channel = "meeting-channel" if initial_meeting else "channel"
+    assert calls["post_channels"] == [channel] * (2 if failure == "post" else 1)
+    assert calls["upsert"] == ["event-0", "event-0"]
+    if failure == "post":
+        assert events[0]["name"] in calls["post"][-1]["content"]
+    else:
+        assert calls["reaction"][0] == calls["reaction"][1]

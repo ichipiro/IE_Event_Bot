@@ -165,6 +165,12 @@ def test_notify_retry_uses_same_message_then_delivers_deferred_event(monkeypatch
     first_id = first["message_id"]
     assert len(pages) == len(messages) == 1
     adapter = BatchDiscordKV(StateStore(env), owner(env))
+    snapshot = run(adapter.state().get_discord_snapshot())
+    assert json.loads(snapshot[first["discord_event_id"]])["_creation_notice"] == {
+        "channel_id": CHANNEL,
+        "message_id": first_id,
+    }
+    assert "_creation_notice" not in json.loads(snapshot[second["discord_event_id"]])
     assert run(adapter.state().get_json(KEYS[1])) == [
         {
             "op": "notify",
@@ -189,6 +195,14 @@ def test_notify_retry_uses_same_message_then_delivers_deferred_event(monkeypatch
     assert call(env, "/advance")[1]["status"] == "drained"
     assert len(pages) == len(messages) == 2
     assert run(adapter.state().get_json(KEYS[1])) == []
+    snapshot = run(adapter.state().get_discord_snapshot())
+    assert {
+        event_id: json.loads(fingerprint)["_creation_notice"]
+        for event_id, fingerprint in snapshot.items()
+    } == {
+        slot["discord_event_id"]: {"channel_id": CHANNEL, "message_id": slot["message_id"]}
+        for slot in owner(env)["fixtures"]
+    }
     assert call(env, "/verify")[0] == 200
     assert call(env, "/verify")[0] == 200
     assert (

@@ -105,6 +105,8 @@ def _check_workflow(text: str) -> list[str]:
     _expect(errors, text.count("deploy-and-notion-writeback-retry-smoke") == 3, "notion_writeback_mode_contract_changed")
     _expect(errors, text.count("deploy-and-google-boundary-smoke") == 3, "google_boundary_mode_contract_changed")
     _expect(errors, text.count("deploy-and-google-matrix-smoke") == 3, "google_matrix_mode_contract_changed")
+    _expect(errors, text.count("deploy-and-schedule-features-smoke") == 3, "schedule_features_mode_contract_changed")
+    _expect(errors, text.count("deploy-and-schedule-features-recovery") == 3, "schedule_features_recovery_contract_changed")
     _expect(errors, text.count("deploy-and-google-full-smoke") == 3, "google_full_mode_contract_changed")
     _expect(errors, text.count("deploy-and-google-sync-smoke") == 3, "google_sync_mode_contract_changed")
     _expect(errors, text.count("deploy-and-google-sync-recovery") == 3, "google_sync_recovery_contract_changed")
@@ -191,8 +193,15 @@ def _check_workflow(text: str) -> list[str]:
             f"worker_origin_secret_scope_changed:{name}",
         )
 
-    deploy_block = _step_block(text, "Deploy and run selected write smoke")
+    deploy_block = _step_block(text, "Deploy and run selected operation")
     cleanup_block = _step_block(text, "Always cleanup resources created by this run")
+    _expect(
+        errors,
+        "          - deploy-and-register-calendar\n" in text
+        and "inputs.mode == 'deploy-and-register-calendar'" in deploy_block
+        and "deploy-and-register-calendar" not in cleanup_block,
+        "register_calendar_mode_contract_changed",
+    )
     _expect(errors, "inputs.mode == 'deploy-and-discord-state-smoke'" in cleanup_block, "cleanup_discord_state_mode_guard_missing")
     _expect(errors, "inputs.mode == 'deploy-and-discord-kv-smoke'" in cleanup_block, "cleanup_discord_kv_mode_guard_missing")
     _expect(errors, "inputs.mode == 'deploy-and-discord-batch-smoke'" in cleanup_block, "cleanup_discord_batch_mode_guard_missing")

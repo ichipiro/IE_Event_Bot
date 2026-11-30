@@ -54,6 +54,20 @@ bash -n tools/configure_github_e2e_environment.sh
 
 これらも通信先をテスト代替へ差し替えるか、設定ファイルだけを読む。実 Worker や外部サービスへは接続しない。
 
+## 専用カレンダーのブラウザー E2E
+
+`npm ci` と Chromium の準備後、リポジトリルートで実行する。
+
+```bash
+node --test tools/run_calendar_browser_e2e.mjs
+```
+
+ローカル HTTPS Worker にテスト用の署名を付けた Discord のコマンド要求を送る。通常チャンネルと定例会チャンネルのどちらでも、内部イベント DB の日別予定と定例会が実行者に表示されることを確認する。公開画面では匿名で日付を選び、外部公開用 DB の予定だけが表示されることも確認する。Activity では Discord のフレームを代替し、コマンドからの直接起動、対象サーバーのインスタンスを照合した後の予定取得、チャンネルごとの指定月、日付選択、月移動、照合できないリクエストの拒否を確認する。Discord と Notion の API にはテスト用の応答を使う。
+
+実環境の専用画面は、E2E Worker に E2E 用の外部公開データベースと配信先を設定し、ブラウザーから開く。Discord からの導線も確認する場合は、E2E 用 Discord アプリにコマンドを登録する。[Discord のコマンド登録](../README.md#42-discord-のカレンダー表示)・[専用画面の設定](../README.md#43-カレンダーの専用画面)
+
+実環境の Activity は、E2E 用 Discord アプリの Activity 設定と URL Mapping を適用後、E2E サーバー内で起動する。`wrangler.e2e.jsonc` の `NOTION_DISCORD_CALENDAR_ID` が `/calendar` と Activity の手動テスト用 DB を指定する。`deploy-and-register-calendar` は E2E Worker の Notion インテグレーションでその DB を読み取ってから Discord の登録を行う。[Discord Activity の設定](../README.md#44-discord-activity-のカレンダー)
+
 ## 2026-11-09の同期・CI回帰
 
 認証欠落、Notion検索失敗、往復同期の由来、PR branchのシェル展開、Calendar変更時のwatch、DOの期限切れdedupeを回帰対象へ追加した。再現テスト、all-sync step 6の通常upsertでのtoken欠落・実Notion400と残件2件の復旧、最終3実行とCPU中断後の回収履歴は[今回の検証記録](e2e/E2E-SYNC-REGRESSIONS-20261109.md)を参照する。6件は対象の有限ケースとして完了した。
@@ -130,6 +144,8 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 | `deploy-and-qa-normal-smoke` | 空の専用Q&A DBに3件を作り、通常HTTPハンドラによる全件取得・採番・共有cache・通知・重複抑止と回収を検証する |
 | `deploy-and-reminder-normal-smoke` | 空の専用Guildへ4予定を作成し、通常HTTPハンドラの全件取得・2件選別・共有KV・通知・別HTTP重複抑止を検証して回収する |
 | `deploy-and-reminder-smoke` | 専用 Worker を deploy し、所有 Scheduled Event の前日通知と重複抑止を検証後、Discord event と message を cleanup する |
+| `deploy-and-schedule-features-smoke` | 専用 Worker で定例会の通知先と公開除外、繰り返し予定の翌日切り替え、単発・繰り返し予定の Notion 日程申請と競合を検証し、所有資源を回収する |
+| `deploy-and-schedule-features-recovery` | 回収が残った日程変更シナリオの run ID と所有状態を照合し、専用 Worker から該当 run の資源を回収する |
 | `deploy-and-notion-cleanup-normal-smoke` | 通常HTTPハンドラで専用DB全件取得・期限判定・共有KV・別HTTPのinterval guardを検証し、所有ページと共有キーを回収する |
 | `deploy-and-notion-cleanup-smoke` | 専用 Worker を deploy し、所有する期限到来・将来日時の Notion page だけで期限判定と interval guard を検証後、両 page を cleanup する |
 | `deploy-and-webhook-simulation-smoke` | 専用 Worker を deploy し、共通Webhook ingressのtoken拒否・message重複抑止と、所有Google eventの差分取得・Notion反映を検証後、両資源と重複状態をcleanupする |
@@ -137,6 +153,8 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 | `deploy-and-webhook-change-smoke` | 専用 Worker を deploy し、所有eventの更新でGoogleの実`exists`通知を発生させ、共通dispatchからその1件だけをNotionへ反映後、watch、dedupe、event、pageをcleanupする |
 
 復旧モードでは既存run IDを必須とし、他モードへの指定を拒否する。一覧取得で適用前に停止したことがstageから確定し、checkpointもNotion page IDもない旧delta記録では、Notion再検索で0件を確認した後に未作成として回収を完了できる。適用開始の痕跡がある場合はdirtyを維持する。
+
+日程変更のシナリオは、ステージングの Notion 内部 DB に作るテストページの下に内部・公開 DB を用意する。定例会にはステージングのリマインド用チャンネルを割り当てる。日程変更通知を Discord API から読み戻し、同じイベントの作成通知への返信であることを照合する。参加表明用の Bot の ✅ は作成通知だけに付くことを確認する。前日通知と翌日切り替えは、対象予定と検証時刻を渡して通常の判定処理を呼び、外部 API への反映を読み戻す。翌日の切り替えは、日程変更後の開始時刻（日本時間）の1秒前と到達時を検証する。
 
 書き込みモードは、各 `seed_fixture`、`trigger_sync`、または所有資源限定の `trigger_job` の監査開始記録がある service / scenario だけを run ID 付きで cleanup する。実行 CLI 内の cleanup に加え、workflow の `always()` step でも一時失敗を最大3回再試行する。所有権不一致、旧 manifest、対象 fingerprint 不一致は再試行せず、他 run の資源を削除しない。
 

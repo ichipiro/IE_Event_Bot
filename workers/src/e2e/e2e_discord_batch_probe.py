@@ -198,12 +198,26 @@ async def _read_state(env, store, manifest, pending: bool, google=None, notifica
         if pending
         else []
     )
+    creation_notices = {}
     if notification:
         await notification.read_state(pending)
         queue = notification.queue(pending)
+        creation_notices = {
+            slot["discord_event_id"]: {
+                "channel_id": notification.channel,
+                "message_id": slot["message_id"],
+            }
+            for slot in manifest["fixtures"]
+            if slot.get("message_id")
+        }
     if (
         await state.get_discord_snapshot()
-        != snapshot_with_pending({str(e["id"]): _fingerprint(e) for e in events}, {}, queue)
+        != snapshot_with_pending(
+            {str(e["id"]): _fingerprint(e) for e in events},
+            {},
+            queue,
+            creation_notices=creation_notices,
+        )
         or await state.get_json("sync:discord_notion_queue") != queue
     ):
         raise BatchError("discord_batch_not_ready")

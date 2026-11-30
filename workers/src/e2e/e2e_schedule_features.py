@@ -1,0 +1,362 @@
+"""予定変更の実サービスE2Eを、実行が所有する予定・通知・Notion DBに限定する。"""
+
+import asyncio
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from discord_notion_sync import _list_discord_scheduled_events, run_discord_notion_poll_sync
+from e2e.e2e_discord_probe import _has_own_check_reaction
+from e2e.e2e_google_sync_state import digest
+from e2e.e2e_schedule_notion import cleanup_notion, prepare_notion, public_event_ids, read_notion_page, submit_notion_request
+from e2e.e2e_schedule_stage import (
+    calendar_token, cleanup_calendar, cleanup_discord, move_calendar_single,
+    owned_messages, read_calendar_event, seed_calendar,
+)
+from google_calendar_sync import run_google_delta_fetch
+from google_recurring import RECURRING_STATE_KEY
+from jobs import _run_reminder_events
+from notion_schedule_store import CONFLICT, DONE, schedule_confirmed_date, schedule_request_key, schedule_request_status
+from state import StateStore
+
+
+SERVICE = "schedule_features"
+PHASES = ("prepare", "initial", "requests", "conflict", "reminder", "rollover", "cleanup")
+_JST = timezone(timedelta(hours=9))
+_KV_KEYS = {
+    RECURRING_STATE_KEY, "map:gcal_discord", "map:gcal_notion", "discord:snapshot", "sync:updated_min",
+    "sync:last_epoch", "sync:google_apply_queue", "sync:discord_notion_queue", "result:sync_all", "reminder_cache",
+}
+_TARGET_KEYS = ("GOOGLE_CALENDAR_ID", "DISCORD_GUILD_ID", "NOTION_EVENT_INTERNAL_ID", "EVENT_CREATE_CHANNEL_ID", "REMINDER_CHANNEL_ID")
+_CREATED = "新しいイベントが作成されました"
+_CHANGED = "イベントの日程が変更されました"
+_REMINDER = "明日開催のイベントがあります"
+_REPLY_MESSAGE_TYPE = 19
+
+
+class ScheduleCheckError(RuntimeError):
+    """ログに保存できる固定の検証エラー。"""
+
+
+def _check(condition, code):
+    if not condition:
+        raise ScheduleCheckError(f"schedule_features_{code}")
+
+
+def _targets(env):
+    values = {key: str(getattr(env, key, "") or "").strip() for key in _TARGET_KEYS}
+    _check(all(values.values()) and values["EVENT_CREATE_CHANNEL_ID"] != values["REMINDER_CHANNEL_ID"], "config_invalid")
+    return {f"{key.lower()}_sha256": digest(value) for key, value in values.items()}
+
+
+class _RunKV:
+    """通常StateStoreのキーを専用namespace内のrun prefixへ限定する。"""
+
+    def __init__(self, kv, run_id, page_ids):
+        self.kv = kv
+        self.prefix = f"e2e:schedule_features:{run_id}:"
+        self.keys = _KV_KEYS | {schedule_request_key(page_id) for page_id in page_ids}
+        self.written = {}
+
+    def _key(self, key):
+        _check(key in self.keys, "unexpected_state_key")
+        return self.prefix + key
+
+    async def get(self, key):
+        storage_key = self._key(key)
+        if key in self.written:
+            return self.written[key]
+        return await self.kv.get(storage_key)
+
+    async def put(self, key, value, **kwargs):
+        await self.kv.put(self._key(key), value, **kwargs)
+        self.written[key] = value
+
+    async def delete(self, key):
+        await self.kv.delete(self._key(key))
+        self.written[key] = None
+
+    async def cleanup(self):
+        for key in sorted(self.keys):
+            await self.delete(key)
+
+
+class _ScenarioEnv:
+    GOOGLE_RECURRING_NEXT_ONLY = "true"
+    NOTION_SCHEDULE_REQUESTS_ENABLED = "true"
+    SYNC_ALL_INCLUDE_DISCORD_NOTION = "true"
+    DISCORD_SYNC_ENABLED = "true"
+    DISCORD_TO_GOOGLE_SYNC_ENABLED = "true"
+    KV_SYNC_COOLDOWN_ENABLED = "false"
+    SYNC_COORDINATOR = None
+    GOOGLE_TOKEN_BROKER_URL = ""
+
+    def __init__(self, env, owner, token):
+        self.base = env
+        self.GOOGLE_API_BEARER_TOKEN = token
+        self.NOTION_EVENT_INTERNAL_ID = owner["internal_db"]
+        self.NOTION_EVENT_ID = owner["external_db"]
+        self.REGULAR_MEETING_CHANNEL_ID = env.REMINDER_CHANNEL_ID
+        self.REMINDER_CHANNEL_ID = env.EVENT_CREATE_CHANNEL_ID
+        self.STATE_KV = _RunKV(env.STATE_KV, owner["run_id"], owner.get("page_ids", []))
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+
+def _instant(value):
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _slot_time(event, field):
+    return _instant((event.get(field) or {}).get("dateTime"))
+
+
+def _owned_google(owner, events):
+    ids = {owner[key] for key in ("parent_id", "single_id", "first_id", "second_id")}
+    marking = f"ie-event-bot-e2e-schedule:{owner['run_id']}"
+    selected = []
+    for event in events:
+        if event.get("id") not in ids:
+            continue
+        _check(event.get("status") == "cancelled" or marking in str(event.get("description") or ""), "google_owner_mismatch")
+        selected.append(event)
+    return selected
+
+
+def _owned_discord(owner, events):
+    marker = f"ie-event-bot-e2e-schedule:{owner['run_id']}"
+    titles = {f"定例会 E2E schedule {owner['run_id']}", f"E2E schedule {owner['run_id']}"}
+    return [event for event in events if event.get("name") in titles
+            and marker in str(event.get("description") or "")
+            and (event.get("entity_metadata") or {}).get("location") == marker]
+
+
+async def _sync(invoke, env, state, owner, now=None):
+    async def fetch_owned(call_env, call_state, *, commit_cursor):
+        return await run_google_delta_fetch(
+            call_env, call_state, commit_cursor=commit_cursor, now_utc=now,
+            event_selector=lambda events: _owned_google(owner, events),
+        )
+
+    async def poll_owned(call_env, call_state):
+        async def select_events(events):
+            return _owned_discord(owner, events)
+
+        return await run_discord_notion_poll_sync(call_env, call_state, event_selector=select_events)
+
+    result = {}
+    for attempt in range(4):
+        response = await invoke(None, state, "manual", dispatch_env=env, google_fetcher=fetch_owned, discord_runner=poll_owned)
+        result = json.loads(await response.text())
+        if (response.status == 200 and result.get("ok") is True
+                and (result.get("google_apply") or {}).get("pending_events") == 0
+                and (result.get("discord_notion") or {}).get("pending_changes") == 0
+                and (result.get("notion_schedule") or {}).get("pending") == 0):
+            return result["notion_schedule"]
+        if attempt < 3:
+            await asyncio.sleep(2)
+    for name in ("google", "google_apply", "discord_notion", "notion_schedule"):
+        detail = result.get(name) or {}
+        if detail.get("ok") is not True:
+            reason = detail.get("error") or next(iter(detail.get("errors") or []), "")
+            code = str(reason).partition(":")[0]
+            if re.fullmatch(r"[a-z][a-z0-9_]{1,40}", code):
+                raise ScheduleCheckError(f"schedule_features_{name}_{code}")
+            raise ScheduleCheckError(f"schedule_features_{name}_failed")
+    raise ScheduleCheckError("schedule_features_sync_incomplete")
+
+
+async def _discord_events(env, owner):
+    events, error = await _list_discord_scheduled_events(env)
+    _check(isinstance(events, list) and error is None, "discord_list_failed")
+    return _owned_discord(owner, events or [])
+
+
+async def _verify_projection(env, state, owner, google_id, expected_start, expected_end, status=None):
+    page_id = (await state.get_gcal_notion_map())["internal"].get(google_id)
+    discord_id = (await state.get_gcal_discord_map()).get(google_id)
+    _check(bool(page_id and discord_id), "projection_missing")
+    page = await read_notion_page(env, page_id)
+    discord = next((event for event in await _discord_events(env, owner) if event.get("id") == discord_id), None)
+    google = await read_calendar_event(env, google_id)
+    _check(bool(page and discord and google), "projection_unreadable")
+    assert page is not None and discord is not None and google is not None
+    shown = schedule_confirmed_date(env, page) or {}
+    _check((_instant(shown.get("start")), _instant(shown.get("end"))) == (expected_start, expected_end), "notion_date_mismatch")
+    _check((_instant(discord["scheduled_start_time"]), _instant(discord["scheduled_end_time"])) ==
+           (expected_start, expected_end), "discord_date_mismatch")
+    _check((_slot_time(google, "start"), _slot_time(google, "end")) == (expected_start, expected_end), "google_date_mismatch")
+    if status is not None:
+        _check(schedule_request_status(page) == status, "notion_status_mismatch")
+    return page_id, discord
+
+
+async def _source_dates(env, event_id):
+    source = await read_calendar_event(env, event_id)
+    _check(source is not None, "google_fixture_missing")
+    assert source is not None
+    return _slot_time(source, "start"), _slot_time(source, "end")
+
+
+async def _channel_messages(env, owner):
+    normal = await owned_messages(env, owner["run_id"], env.EVENT_CREATE_CHANNEL_ID)
+    meeting = await owned_messages(env, owner["run_id"], env.REMINDER_CHANNEL_ID)
+    return normal, meeting
+
+
+async def _verify_messages(env, owner, notice, *, normal, meeting):
+    channels = await _channel_messages(env, owner)
+    counts = [sum(notice in message["content"] for message in messages) for messages in channels]
+    _check(counts == [normal, meeting], "notification_mismatch")
+    return channels
+
+
+async def _verify_change_replies(env, owner):
+    event_prefix = f"https://discord.com/events/{str(env.DISCORD_GUILD_ID).strip()}/"
+    for messages in await _verify_messages(env, owner, _CHANGED, normal=1, meeting=1):
+        originals = [message for message in messages if _CREATED in message["content"]]
+        _check(len(originals) == 1, "notification_original_mismatch")
+        original = originals[0]
+        change = next(message for message in messages if _CHANGED in message["content"])
+        reference = change.get("message_reference")
+        event_url = next((line for line in original["content"].splitlines() if line.startswith(event_prefix)), "")
+        _check(bool(event_url) and change.get("type") == _REPLY_MESSAGE_TYPE and isinstance(reference, dict)
+               and reference.get("message_id") == original["id"]
+               and reference.get("channel_id") == original["channel_id"]
+               and event_url in change["content"].splitlines(), "notification_reply_mismatch")
+        _check(_has_own_check_reaction(original) and not _has_own_check_reaction(change)
+               and "✅リアクション" not in change["content"], "notification_reply_attendance_mismatch")
+
+
+async def _test_phase(phase, env, owner, invoke):
+    scenario = _ScenarioEnv(env, owner, await calendar_token(env))
+    state = StateStore(scenario)
+    first, second, single = (owner[key] for key in ("first_id", "second_id", "single_id"))
+    if phase == "initial":
+        await _sync(invoke, scenario, state, owner)
+        meeting_page, _ = await _verify_projection(scenario, state, owner, first, *(await _source_dates(scenario, first)))
+        normal_page, _ = await _verify_projection(scenario, state, owner, single, *(await _source_dates(scenario, single)))
+        _check(set((await state.get_gcal_discord_map()).keys()) == {first, single}, "extra_occurrence")
+        _check(set((await state.get_gcal_notion_map())["internal"]) == {first, single}, "extra_notion_occurrence")
+        _check(await public_event_ids(env, owner["external_db"]) == {single}, "public_visibility_mismatch")
+        await _verify_messages(env, owner, _CREATED, normal=1, meeting=1)
+        owner["page_ids"] = [meeting_page, normal_page]
+    elif phase == "requests":
+        desired = {}
+        for event_id, page_id in zip((first, single), owner["page_ids"], strict=True):
+            start, end = await _source_dates(scenario, event_id)
+            desired[event_id] = [start + timedelta(minutes=20), end + timedelta(minutes=20)]
+            await submit_notion_request(env, owner["internal_db"], page_id, *(value.isoformat() for value in desired[event_id]))
+        detail = await _sync(invoke, scenario, state, owner)
+        _check(detail.get("conflicts") == 0, "unexpected_conflict")
+        for event_id, dates in desired.items():
+            await _verify_projection(scenario, state, owner, event_id, *dates, status=DONE)
+        await _verify_change_replies(env, owner)
+    elif phase == "conflict":
+        start, end = await _source_dates(scenario, single)
+        requested = start + timedelta(minutes=20), end + timedelta(minutes=20)
+        actual = start + timedelta(minutes=40), end + timedelta(minutes=40)
+        await submit_notion_request(env, owner["internal_db"], owner["page_ids"][1], *(date.isoformat() for date in requested))
+        await move_calendar_single(scenario, owner["run_id"], single, *actual)
+        await _sync(invoke, scenario, state, owner)
+        page_id, _ = await _verify_projection(scenario, state, owner, single, *actual, status=CONFLICT)
+        page = await read_notion_page(env, page_id)
+        preserved = ((page or {}).get("properties") or {}).get("変更後の日時", {}).get("date") or {}
+        _check((_instant(preserved.get("start")), _instant(preserved.get("end"))) == requested, "conflict_request_lost")
+        await _verify_change_replies(env, owner)
+    elif phase == "reminder":
+        start, end = await _source_dates(scenario, first)
+        _, event = await _verify_projection(scenario, state, owner, first, start, end)
+        probe_now = start - timedelta(hours=24, minutes=1)
+        for _ in range(2):
+            reply = await _run_reminder_events(scenario, state, [event], now_utc=probe_now, return_detail=True)
+            _check(isinstance(reply, dict) and reply.get("ok") is True, "reminder_failed")
+        await _verify_messages(env, owner, _REMINDER, normal=0, meeting=1)
+    elif phase == "rollover":
+        start, end = await _source_dates(scenario, first)
+        next_day = end.astimezone(_JST).date() + timedelta(days=1)
+        rollover_at = datetime.combine(next_day, start.astimezone(_JST).timetz())
+        await _sync(invoke, scenario, state, owner, rollover_at - timedelta(seconds=1))
+        _check(second not in await state.get_gcal_discord_map(), "early_rollover")
+        _check(second not in (await state.get_gcal_notion_map())["internal"], "early_notion_rollover")
+        await _sync(invoke, scenario, state, owner, rollover_at)
+        await _verify_projection(scenario, state, owner, second, *(await _source_dates(scenario, second)))
+        _check(await public_event_ids(env, owner["external_db"]) == {single}, "rollover_visibility_mismatch")
+        await _verify_messages(env, owner, _CREATED, normal=1, meeting=2)
+
+
+async def _phase(env, store, run_id, phase, invoke):
+    owner = await store.get_e2e_manifest(SERVICE)
+    fingerprints = _targets(env)
+    if phase == "prepare":
+        _check(not owner or not owner.get("dirty"), "environment_dirty")
+        _check(bool(getattr(env, "STATE_KV", None)), "kv_binding_missing")
+        _check(not any(await _channel_messages(env, {"run_id": run_id})), "notification_fixture_collision")
+        await calendar_token(env)
+        owner = {"kind": SERVICE, "version": 1, "dirty": True, "run_id": run_id,
+                 "stage": "preparing", "stages": {}, "resource_fingerprints": fingerprints}
+        await store.put_e2e_manifest(SERVICE, owner)
+
+        async def save_anchor(anchor_id):
+            assert owner is not None
+            owner["anchor_id"] = anchor_id
+            await store.put_e2e_manifest(SERVICE, owner)
+
+        owner["internal_db"], owner["external_db"] = await prepare_notion(env, run_id, save_anchor)
+        owner.update(await seed_calendar(env, run_id))
+    elif phase == "cleanup":
+        if not owner or (not owner.get("dirty") and owner.get("last_run_id") == run_id):
+            return
+        _check(owner.get("run_id") == run_id and owner.get("resource_fingerprints") == fingerprints, "cleanup_owner_mismatch")
+        failed = False
+        for cleanup in (
+            lambda: cleanup_discord(env, run_id), lambda: cleanup_calendar(env, run_id),
+            lambda: cleanup_notion(env, run_id, owner.get("anchor_id")),
+            lambda: _RunKV(env.STATE_KV, run_id, owner.get("page_ids", [])).cleanup(),
+        ):
+            try:
+                await cleanup()
+            except Exception:
+                failed = True
+        _check(not failed, "cleanup_incomplete")
+        await store.put_e2e_manifest(SERVICE, {
+            "kind": SERVICE, "version": 1, "dirty": False, "last_run_id": run_id, "stage": phase,
+            "outcome": "passed" if owner["stage"] == "rollover" else "failed_clean",
+            "stages": {**owner["stages"], f"{SERVICE}_{phase}": 200},
+            "resource_fingerprints": fingerprints,
+        })
+        return
+    else:
+        previous_phase = PHASES[PHASES.index(phase) - 1]
+        _check(bool(owner and owner.get("dirty") and owner.get("run_id") == run_id
+                    and owner.get("resource_fingerprints") == fingerprints and owner.get("stage") == previous_phase),
+               "phase_owner_mismatch")
+        assert owner is not None
+        await _test_phase(phase, env, owner, invoke)
+    owner["stage"] = phase
+    owner["stages"][f"{SERVICE}_{phase}"] = 200
+    await store.put_e2e_manifest(SERVICE, owner)
+
+
+async def run_schedule_features(env, run_id, phase, invoke):
+    store = StateStore(env)
+    stub = env.SYNC_COORDINATOR.getByName("e2e:schedule-features-control")
+    control = f"{run_id}-{uuid4().hex}"
+    result = {"ok": True, "stage": phase, "run_id": run_id, "dirty": phase != "cleanup"}
+    lock = await store._sync_do_rpc(stub, "acquire", {"owner": control, "ttl_seconds": 300})
+    if not isinstance(lock, dict) or lock.get("ok") is not True:
+        return {**result, "ok": False, "error": "schedule_features_busy"}
+    try:
+        await asyncio.wait_for(_phase(env, store, run_id, phase, invoke), timeout=150)
+        return result
+    except (ScheduleCheckError, RuntimeError) as exc:
+        code = str(exc)
+        if not re.fullmatch(r"schedule_(?:features|notion|stage)_[a-z0-9_]{1,70}", code):
+            code = "schedule_features_probe_failed"
+        return {**result, "ok": False, "error": code, "dirty": True}
+    except Exception:
+        return {**result, "ok": False, "error": "schedule_features_probe_failed", "dirty": True}
+    finally:
+        await store._sync_do_rpc(stub, "release", {"owner": control})

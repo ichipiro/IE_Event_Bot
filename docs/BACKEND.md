@@ -33,6 +33,7 @@ StateStore
 | `workers/src/google_auth.py` | Google アクセストークンの優先順位、取得、KV キャッシュ |
 | `workers/src/google_watch.py` | Google Calendar watch の登録・更新・期限確認 |
 | `workers/src/jobs.py` | Q&A 通知、前日リマインド、Notion クリーンアップ |
+| `workers/src/notion_calendar_data.py` | Notion の内部・外部公開イベント DB から月表示を取得 |
 | `workers/src/health_checks.py` | Notion、Discord、Google の疎通診断 |
 | `workers/src/state.py` | 状態ストアの抽象化 |
 | `workers/src/sync_lock_do.py` | `SyncCoordinator` Durable Object |
@@ -45,6 +46,10 @@ StateStore
 
 - `GET /health`
 - `POST /gcal/webhook`
+- `POST /discord/interactions`
+- `GET /calendar`
+- `GET /`、`GET /activity`（Discord Activity が有効な場合）
+- `GET /activity.js`、`GET /activity.css`（Discord Activity が有効な場合）
 - `GET|POST /sync/all`
 - `GET|POST /gcal/sync`
 - `GET|POST /sync/discord-notion`

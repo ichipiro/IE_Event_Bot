@@ -6,6 +6,9 @@ from typing import Any
 from workers import fetch as _runtime_fetch
 
 from google_auth import get_google_access_token
+from google_recurring import (
+    RECURRING_STATE_KEY, RecurringError, prepare_recurring_state, select_recurring_events,
+)
 
 
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
@@ -65,6 +68,8 @@ async def _google_events_list(
     *,
     updated_min: str | None,
     fetch_impl=None,
+    single_events: bool = True,
+    validate_response: bool = False,
 ):
     # Google Calendar API の events.list を最後のページまで全部たどって、イベント一覧をまとめて取得する
     events = []
@@ -72,7 +77,7 @@ async def _google_events_list(
 
     while True:
         params = [
-            "singleEvents=true",
+            f"singleEvents={'true' if single_events else 'false'}",
             "showDeleted=true",
             "maxResults=2500",
         ]
@@ -106,7 +111,14 @@ async def _google_events_list(
             try:
                 data = json.loads(text)
             except Exception:
+                if validate_response:
+                    return None, 502, "google_list_invalid_response"
                 data = {}
+        if validate_response and (
+            not isinstance(data, dict) or not isinstance(data.get("items", []), list)
+            or any(not isinstance(event, dict) for event in data.get("items", []))
+        ):
+            return None, 502, "google_list_invalid_response"
         events.extend(data.get("items") or [])
 
         # 次ページがあるかどうか判定
@@ -116,7 +128,10 @@ async def _google_events_list(
     return events, 200, ""
 
 
-async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetch_impl=None):
+async def run_google_delta_fetch(
+    env, state, *, commit_cursor: bool = True, fetch_impl=None, event_selector=None,
+    now_utc: datetime | None = None,
+):
     """
     Googleカレンダーの差分イベントを取る
     KV の同期カーソル(updated_min)を更新する
@@ -130,7 +145,28 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
     if not bearer_token:
         return {"ok": False, "error": "missing_google_access_token", "events": 0}
 
+    recurring_enabled = _env_text(env, "GOOGLE_RECURRING_NEXT_ONLY", "false").lower() in ("1", "true", "yes", "on")
+    recurring_state: dict = {}
+    bootstrap = False
+    calendar_changed = False
+    if recurring_enabled:
+        if not state.enabled():
+            return {"ok": False, "error": "google_recurring_state_required", "events": 0}
+        try:
+            previous_recurring = await state.get_json(RECURRING_STATE_KEY, None)
+            calendar_changed = isinstance(previous_recurring, dict) and previous_recurring.get("calendar_id") != calendar_id
+            recurring_state, bootstrap = prepare_recurring_state(
+                calendar_id, previous_recurring,
+            )
+        except RecurringError as exc:
+            return {"ok": False, "error": str(exc), "events": 0}
+
     updated_min = await state.get_sync_updated_min() if state.enabled() else None
+    if calendar_changed:
+        updated_min = None
+    previous_cursor = _parse_rfc3339(updated_min)
+    if previous_cursor is not None and previous_cursor.tzinfo is None:
+        previous_cursor = previous_cursor.replace(tzinfo=timezone.utc)
     if updated_min:
         dt = _parse_rfc3339(updated_min)
         if dt is not None:
@@ -139,20 +175,26 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
             # KVの同期カーソルが壊れていたら完全同期を実行する.
             updated_min = None
     # 同期カーソル無しの最初の同期は常に完全同期を実行する.
+    request_updated_min = None if bootstrap else updated_min
+    list_options = {"single_events": False, "validate_response": True} if recurring_enabled else {}
     events, status, body = await _google_events_list(
         calendar_id,
         bearer_token,
-        updated_min=updated_min,
+        updated_min=request_updated_min,
         fetch_impl=fetch_impl,
+        **list_options,
     )
-    if events is None and status == 400 and updated_min:
+    full_fallback = False
+    if events is None and status == 400 and request_updated_min:
         # カーソルが壊れている場合は完全同期にフォールバック.
         events, status, body = await _google_events_list(
             calendar_id,
             bearer_token,
             updated_min=None,
             fetch_impl=fetch_impl,
+            **list_options,
         )
+        full_fallback = True
     if events is None and status == 410:
         # カーソルが古すぎる場合は完全同期にフォールバック.
         events, status, body = await _google_events_list(
@@ -160,7 +202,9 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
             bearer_token,
             updated_min=None,
             fetch_impl=fetch_impl,
+            **list_options,
         )
+        full_fallback = True
     if events is None:
         return {
             "ok": False,
@@ -169,6 +213,8 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
             "events": 0,
             "body": body[:500],
         }
+    if event_selector is not None:
+        events = event_selector(events)
     
     # 取得イベントの updated 時刻を解析
     updated_values = [_parse_rfc3339((e or {}).get("updated")) for e in events]
@@ -179,8 +225,32 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
         if updated_values
         else _to_rfc3339_z(datetime.now(timezone.utc))
     )
+    result_extra = {}
+    if recurring_enabled:
+        if bootstrap and updated_min and not full_fallback:
+            # 台帳初期化の全件一覧を、古い単発予定の再作成へ流さない。
+            cutoff = _parse_rfc3339(updated_min)
+            events = [event for event in events if (
+                event.get("recurrence") or event.get("recurringEventId")
+                or event.get("status") == "cancelled"
+                or ((edited := _parse_rfc3339(event.get("updated"))) is not None
+                    and cutoff is not None and edited >= cutoff)
+            )]
+            next_instant = _parse_rfc3339(next_cursor)
+            if previous_cursor is not None and next_instant is not None and previous_cursor > next_instant:
+                next_cursor = _to_rfc3339_z(previous_cursor)
+        try:
+            events, recurring_state, selected_ids = await select_recurring_events(
+                calendar_id, bearer_token, recurring_state, events,
+                now_utc=now_utc or datetime.now(timezone.utc), fetch_impl=fetch_impl or fetch,
+            )
+        except RecurringError as exc:
+            return {"ok": False, "error": str(exc), "events": 0}
+        result_extra = {"recurring_state": recurring_state, "recurring_selected_ids": selected_ids}
     # カーソル保存
     if commit_cursor and state.enabled():
+        if recurring_enabled:
+            await state.put_json_if_changed(RECURRING_STATE_KEY, recurring_state)
         await state.set_sync_updated_min(next_cursor)
 
     return {
@@ -188,4 +258,5 @@ async def run_google_delta_fetch(env, state, *, commit_cursor: bool = True, fetc
         "events": len(events),
         "next_updated_min": next_cursor,
         "items": events,
+        **result_extra,
     }

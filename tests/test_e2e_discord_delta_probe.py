@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from workers import Response
@@ -10,6 +11,7 @@ import discord_notion_sync
 from e2e import e2e_discord_delta_probe as probe
 from e2e import e2e_discord_probe
 from e2e import e2e_entry
+from event_notifications import event_notification_channel
 from state import StateStore
 from tests.fakes import Request
 from tests.test_e2e_discord_notion_probe import (
@@ -23,6 +25,16 @@ from tests.test_e2e_discord_notion_probe import (
     response_json,
     run,
 )
+
+
+@pytest.mark.parametrize("name", ["交流会", "11月定例会"])
+def test_delta_env_hides_normal_and_meeting_notification_channels(name):
+    env = probe._DeltaEnv(SimpleNamespace(
+        EVENT_CREATE_CHANNEL_ID="normal-channel",
+        REGULAR_MEETING_CHANNEL_ID="meeting-channel",
+    ))
+
+    assert event_notification_channel(env, {"name": name}, "EVENT_CREATE_CHANNEL_ID") == ""
 
 
 @pytest.mark.parametrize("hide_canceled", [False, True])

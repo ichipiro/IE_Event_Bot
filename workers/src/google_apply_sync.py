@@ -7,6 +7,7 @@ from workers import fetch as _runtime_fetch
 
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_auth import get_google_access_token
+from event_names import REGULAR_MEETING_LABEL, is_regular_meeting
 
 _DISCORD_ACK_PENDING = "_ie_discord_ack_pending"
 
@@ -152,6 +153,12 @@ def _notion_extract_rich_text(page: dict | None, prop_name: str):
         text = str(content).strip()
         return text or None
     return None
+
+
+def _page_in_database(page: dict, database_id: str) -> bool:
+    """ページの親DBをハイフン表記の差を除いて照合する。"""
+    parent_id = str(((page or {}).get("parent") or {}).get("database_id") or "")
+    return bool(parent_id) and parent_id.replace("-", "").lower() == database_id.replace("-", "").lower()
 
 
 def _resolve_discord_event_id_for_google_event(
@@ -519,8 +526,15 @@ def _build_discord_payload(env, event: dict):
     # Googleイベントに location が無い場合に使う代替文字列
     fallback_loc = _env_text(env, "DISCORD_LOCATION_FALLBACK", "Google Calendar")
     location = str((event or {}).get("location") or fallback_loc).strip()
+    original_name = str((event or {}).get("summary") or "(タイトルなし)")
+    name = original_name[: max(1, limit_name)]
+    if is_regular_meeting(original_name) and not is_regular_meeting(name):
+        # 続くDiscordポーリングでも公開除外の分類を維持する。
+        if limit_name < len(REGULAR_MEETING_LABEL):
+            return None
+        name = name[: limit_name - len(REGULAR_MEETING_LABEL)] + REGULAR_MEETING_LABEL
     return {
-        "name": str((event or {}).get("summary") or "(タイトルなし)")[: max(1, limit_name)],
+        "name": name,
         "description": _build_discord_description(
             env,
             (event or {}).get("description"),
@@ -635,7 +649,11 @@ ws    Discord ID(message_id / mapped_id) 探索順:
     return None
 
 
-async def apply_google_events(env, state, events: list[dict], *, discord_syncer=None, notion_updater=None):
+async def apply_google_events(
+    env, state, events: list[dict], *, discord_syncer=None, notion_updater=None,
+    recurring_selection: set[str] | None = None,
+    confirmed_singles: dict[str, dict] | None = None,
+):
     """
     Google Calendar のイベント一覧を受け取り、Notion と Discord に反映する。
     1回で処理しすぎないように件数制限し、失敗分は次回へ繰り越す。
@@ -666,8 +684,29 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
         queued_events = []
  
     # 今回渡されたイベントと、前回残りをマージ
-    # 新イベント
-    incoming_events = list(events or [])
+    # 申請の直後に一覧へ載っていなくても、Googleが確認した単発予定を反映する。
+    confirmed_singles = confirmed_singles or {}
+    unlisted = dict(confirmed_singles)
+    incoming_events = []
+    for event in events or []:
+        confirmed = unlisted.pop(str((event or {}).get("id") or ""), None)
+        if confirmed is not None and event.get("status") != "cancelled":
+            listed_updated = _parse_rfc3339(event.get("updated"))
+            confirmed_updated = _parse_rfc3339(confirmed.get("updated"))
+            if (listed_updated is None or confirmed_updated is None
+                    or listed_updated.tzinfo is None or confirmed_updated.tzinfo is None
+                    or listed_updated <= confirmed_updated):
+                event = confirmed
+        incoming_events.append(event)
+    incoming_events.extend(unlisted.values())
+    if recurring_selection is not None:
+        # 切替前の残件や翌日まで待機していた回は、現在の選出結果に従う。
+        queued_events = [
+            event for event in queued_events
+            if not (event or {}).get("recurringEventId")
+            or (event or {}).get("status") == "cancelled"
+            or str((event or {}).get("id") or "") in recurring_selection
+        ]
     # キュー内イベント
     known_ids = {str((e or {}).get("id") or "") for e in queued_events} 
     queue_positions = {str((e or {}).get("id") or ""): index for index, e in enumerate(queued_events)}
@@ -680,13 +719,20 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
         if event_id in known_ids:
             queued = merged_queue[queue_positions[event_id]]
             pending_hash = (queued or {}).get(_DISCORD_ACK_PENDING)
-            # ack待ちの間に届いた実編集・取消だけは、古い適用済み内容より優先する。
-            if pending_hash and (
+            visibility_changed = is_regular_meeting(str(event.get("summary") or "")) != is_regular_meeting(
+                str((queued or {}).get("summary") or "")
+            )
+            # 申請確認済みの単発、選出中の回の新版、公開区分変更、ack待ちの編集・取消を優先する。
+            recurring_refresh = recurring_selection is not None and bool(event.get("recurringEventId"))
+            if event_id in confirmed_singles or recurring_refresh or visibility_changed or (pending_hash and (
                 (event.get("status") == "cancelled") != (queued.get("status") == "cancelled")
                 or google_content_hash(event) != google_content_hash(queued)
-            ):
+            )):
                 # 以前のGoogle markerへ戻っても、Discordの適用済み内容はまだ古い。
-                merged_queue[queue_positions[event_id]] = {**event, _DISCORD_ACK_PENDING: pending_hash}
+                replacement = dict(event)
+                if pending_hash:
+                    replacement[_DISCORD_ACK_PENDING] = pending_hash
+                merged_queue[queue_positions[event_id]] = replacement
             continue
         queue_positions[event_id] = len(merged_queue)
         merged_queue.append(event)
@@ -709,8 +755,18 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
         if not google_event_id:
             continue
         origin_discord_event_id = _google_origin_discord_event_id(event)
+        exclude_external = (
+            is_regular_meeting(str(event.get("summary") or ""))
+            and event.get("status") != "cancelled"
+        )
         processed += 1
         event_failed = False
+        if (exclude_external and external_db
+                and external_db.replace("-", "").lower() == internal_db.replace("-", "").lower()):
+            had_error = True
+            errors.append(f"notion_external_database_conflict:{google_event_id}")
+            retry_events.append(event)
+            continue
         try:
             # Notion内部DB (マップ -> direct fetch -> DBクエリ).
             page = None
@@ -739,6 +795,14 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
                 # マップで引く
                 if mapped_external_page_id:
                     external_page = await _notion_get_page(env, mapped_external_page_id)
+                    if exclude_external and external_page and (
+                        not _page_in_database(external_page, external_db)
+                        or _notion_extract_rich_text(
+                            external_page, _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"),
+                        ) != google_event_id
+                    ):
+                        # 古い対応表だけを根拠に、別DB・別予定のページを取り下げない。
+                        external_page = None
                     # ページが無ければ削除
                     if not external_page:
                         external_map.pop(google_event_id, None)
@@ -787,6 +851,23 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
                 else:
                     await (discord_syncer or _sync_to_discord)(env, event, page, external_page, gcal_discord_map)
                 continue
+
+            if exclude_external and external_db:
+                if external_page:
+                    if not _page_in_database(external_page, external_db):
+                        raise RuntimeError("notion_external_page_scope_mismatch")
+                    external_discord_id = _notion_extract_rich_text(
+                        external_page, _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID"),
+                    )
+                    if (not external_page.get("archived") and not external_page.get("in_trash")
+                            and not await _notion_archive_page(env, external_page)):
+                        raise RuntimeError("notion_external_archive_failed")
+                    # 公開ページが唯一の対応情報でも、内部同期の失敗後にDiscordを重複作成しない。
+                    if (external_discord_id and external_discord_id != google_event_id
+                            and not gcal_discord_map.get(google_event_id)):
+                        gcal_discord_map[google_event_id] = external_discord_id
+                external_map.pop(google_event_id, None)
+                external_page = None
 
             # イベント内容を取り出す
             name = str((event or {}).get("summary") or "(untitled)")
@@ -846,7 +927,7 @@ async def apply_google_events(env, state, events: list[dict], *, discord_syncer=
                 internal_map[google_event_id] = str(page_id)
 
             # 外部Notionページを更新または作成
-            if external_db:
+            if external_db and not exclude_external:
                 # 既存ページがある場合は更新
                 if external_page:
                     ext_ok = await _notion_update_event(

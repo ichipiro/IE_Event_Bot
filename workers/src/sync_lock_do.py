@@ -16,6 +16,7 @@ from e2e.e2e_google_sync_state import valid_google_transition
 
 
 _E2E_MANIFEST_KINDS = {
+    "schedule_features": "schedule_features",
     "sync_lock": "sync_lock_contention",
     "sync_faults": "sync_state_faults",
     "google_sync": "google_normal_sync",
@@ -183,6 +184,10 @@ class SyncCoordinator(DurableObject):
         # action と現在時刻を取得
         action = str(payload.get("action") or "").strip().lower()
         now = time.time()
+
+        if action in ("save_activity_month", "load_activity_month"):
+            from discord_calendar_launch import activity_month_action
+            return await activity_month_action(self.ctx.storage, action, payload, now)
 
         if action == "enqueue_google_webhook":
             from google_webhook_queue import queue_action

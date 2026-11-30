@@ -36,6 +36,9 @@ on:
           - deploy-and-all-sync-smoke
           - deploy-and-google-boundary-smoke
           - deploy-and-google-matrix-smoke
+          - deploy-and-register-calendar
+          - deploy-and-schedule-features-smoke
+          - deploy-and-schedule-features-recovery
           - deploy-and-google-sync-smoke
           - deploy-and-google-sync-recovery
           - deploy-and-discord-delta-recovery
@@ -266,7 +269,7 @@ jobs:
           E2E_WORKER_URL_SHA256: ${{ secrets.E2E_WORKER_URL_SHA256 }}
           INTERNAL_API_TOKEN: ${{ secrets.INTERNAL_API_TOKEN }}
         run: node tools/run_e2e_workflow.mjs preflight --run-id "$E2E_RUN_ID"
-      - name: Deploy and run selected write smoke
+      - name: Deploy and run selected operation
         if: >-
           ${{ inputs.mode == 'deploy-and-crud-smoke' ||
           inputs.mode == 'deploy-and-discord-google-smoke' ||
@@ -289,6 +292,9 @@ jobs:
           inputs.mode == 'deploy-and-all-sync-smoke' ||
           inputs.mode == 'deploy-and-google-boundary-smoke' ||
           inputs.mode == 'deploy-and-google-matrix-smoke' ||
+          inputs.mode == 'deploy-and-register-calendar' ||
+          inputs.mode == 'deploy-and-schedule-features-smoke' ||
+          inputs.mode == 'deploy-and-schedule-features-recovery' ||
           inputs.mode == 'deploy-and-google-sync-smoke' ||
           inputs.mode == 'deploy-and-google-sync-recovery' ||
           inputs.mode == 'deploy-and-discord-delta-recovery' ||
@@ -340,6 +346,8 @@ jobs:
           inputs.mode == 'deploy-and-all-sync-smoke' ||
           inputs.mode == 'deploy-and-google-boundary-smoke' ||
           inputs.mode == 'deploy-and-google-matrix-smoke' ||
+          inputs.mode == 'deploy-and-schedule-features-smoke' ||
+          inputs.mode == 'deploy-and-schedule-features-recovery' ||
           inputs.mode == 'deploy-and-google-sync-smoke' ||
           inputs.mode == 'deploy-and-google-sync-recovery' ||
           inputs.mode == 'deploy-and-discord-delta-recovery' ||

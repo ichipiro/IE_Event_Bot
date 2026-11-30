@@ -16,10 +16,61 @@ import {
   deploymentEnvironment,
   loadE2eEnvironment,
   readAuditEntries,
+  registerE2eCalendar,
 } from "./e2e_mcp_server.mjs";
 
 
 const RUN_ID = "E2E-20260901T000000Z-1234abcd";
+
+test("日程変更E2Eは固定段階にrunと版を渡し回収を監査する", async () => {
+  const calls = [], audit = [];
+  const version = "f".repeat(64);
+  await withClient({ env: ENV, auditImpl: async (entry) => audit.push(entry),
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      const stage = path.split("/").at(-1);
+      calls.push({ path, method: options.method, headers: options.headers });
+      return jsonResponse({ ok: true, run_id: RUN_ID, stage, dirty: stage !== "cleanup" });
+    },
+  }, async (client) => {
+    const sync = async (sync_phase, version_sha256 = version, scenario = "schedule_features") =>
+      parseToolResult(await client.callTool({ name: "trigger_sync", arguments: {
+        run_id: RUN_ID, scenario, sync_phase, version_sha256,
+      } }));
+    assert.equal((await sync("advance")).error, "sync_phase_forbidden");
+    assert.equal((await sync("initial", version, "google_sync")).error, "sync_phase_forbidden");
+    assert.equal(calls.length, 0);
+    for (const phase of ["prepare", "initial", "requests", "conflict", "reminder", "rollover"]) {
+      assert.equal((await sync(phase)).execution_status, phase);
+      assert.equal(calls.at(-1).path, `/admin/e2e/schedule-features/${phase}`);
+      assert.equal(calls.at(-1).method, "POST");
+      assert.equal(calls.at(-1).headers["X-E2E-Run-ID"], RUN_ID);
+      assert.equal(calls.at(-1).headers["X-E2E-Version-Tag"], RUN_ID);
+      assert.equal(calls.at(-1).headers["X-E2E-Version-ID-SHA256"], version);
+      assert.equal(audit.at(-1).sync_phase, phase);
+    }
+    const cleaned = parseToolResult(await client.callTool({ name: "cleanup_run", arguments: {
+      run_id: RUN_ID, service: "schedule_features", confirmation: `cleanup:schedule_features:${RUN_ID}`,
+    } }));
+    assert.equal(cleaned.execution_status, "cleanup");
+    assert.equal(cleaned.dirty, false);
+    assert.equal(calls.at(-1).path, "/admin/e2e/schedule-features/cleanup");
+    assert.equal(calls.at(-1).headers["X-E2E-Version-Tag"], undefined);
+    assert.equal(audit.at(-1).target, "schedule_features");
+  });
+});
+
+test("日程変更E2Eは異なる段階の成功応答を拒否する", async () => {
+  await withClient({ env: ENV, auditImpl: async () => {}, fetchImpl: async () =>
+    jsonResponse({ ok: true, run_id: RUN_ID, stage: "initial", dirty: true }),
+  }, async (client) => {
+    const result = parseToolResult(await client.callTool({ name: "trigger_sync", arguments: {
+      run_id: RUN_ID, scenario: "schedule_features", sync_phase: "prepare", version_sha256: "f".repeat(64),
+    } }));
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "schedule_features_phase_mismatch");
+  });
+});
 
 test("通常Q&Aの固定phaseへrunとrevisionを渡す", async () => {
   const calls = [];
@@ -474,6 +525,7 @@ test("Wrangler deployへ検証対象run IDだけをversion tagとして渡す", 
   assert.deepEqual(result, { ok: true, status: 0, error: null });
   assert.equal(invocation.command, "npm");
   assert.deepEqual(invocation.args.slice(-2), ["--tag", RUN_ID]);
+  assert.equal(invocation.args.includes("--keep-vars"), false);
   assert.equal(invocation.options.shell, false);
   assert.equal(invocation.options.env.CLOUDFLARE_ACCOUNT_ID, ENV.CLOUDFLARE_ACCOUNT_ID);
   assert.equal(invocation.options.env.CLOUDFLARE_API_TOKEN, ENV.CLOUDFLARE_API_TOKEN);
@@ -481,6 +533,54 @@ test("Wrangler deployへ検証対象run IDだけをversion tagとして渡す", 
   assert.equal(invocation.options.env.WRANGLER_WRITE_LOGS, "false");
   assert.equal(invocation.options.env.WRANGLER_SEND_METRICS, "false");
   assert.deepEqual(invocation.options.stdio, ["ignore", "pipe", "pipe"]);
+  await deployDedicatedWorker(loadE2eEnvironment(ENV), RUN_ID, spawnImpl, { keepVars: true });
+  assert.equal(invocation.args.includes("--keep-vars"), true);
+});
+
+
+test("カレンダー登録は固定のE2E Workerに認証と版を渡す", async () => {
+  const versionSha256 = "a".repeat(64);
+  const calls = [];
+  const audit = [];
+  const result = await registerE2eCalendar(RUN_ID, versionSha256, {
+    env: ENV,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return Response.json({ ok: true, run_id: RUN_ID, command: "calendar" });
+    },
+    auditImpl: async (entry) => audit.push(entry),
+  });
+
+  assert.deepEqual(result, { ok: true, status: 200, error: null });
+  assert.equal(calls.length, 1);
+  const [{ url, options }] = calls;
+  assert.equal(url, `${ENV.E2E_WORKER_URL}/admin/e2e/calendar/register`);
+  assert.equal(options.method, "POST");
+  assert.equal(options.redirect, "error");
+  assert.equal(options.headers.Authorization, `Bearer ${ENV.INTERNAL_API_TOKEN}`);
+  assert.equal(options.headers["X-E2E-Run-ID"], RUN_ID);
+  assert.equal(options.headers["X-E2E-Version-Tag"], RUN_ID);
+  assert.equal(options.headers["X-E2E-Version-ID-SHA256"], versionSha256);
+  assert.deepEqual(audit.map(({ tool, phase }) => [tool, phase]), [
+    ["register_calendar", "start"],
+    ["register_calendar", "finish"],
+  ]);
+  assert.equal(JSON.stringify(audit).includes(ENV.INTERNAL_API_TOKEN), false);
+});
+
+
+test("カレンダー登録の失敗はHTTPステータスだけを記録する", async () => {
+  const versionSha256 = "a".repeat(64);
+  const audit = [];
+  const result = await registerE2eCalendar(RUN_ID, versionSha256, {
+    env: ENV,
+    fetchImpl: async () => Response.json({
+      error: "calendar_registration_discord_rejected", discord_status: 401, details: "private_discord_token",
+    }, { status: 502 }),
+    auditImpl: async (entry) => audit.push(entry),
+  });
+  assert.deepEqual(result, { ok: false, status: 502, error: "calendar_registration_discord_http_401" });
+  assert.equal(JSON.stringify(audit).includes("private_discord_token"), false);
 });
 
 
@@ -2246,6 +2346,32 @@ for (const stage of ["working", "ready", "cleanup"]) {
       assert.equal(result.ok, true);
       assert.equal(result.version_sha256, "d".repeat(64));
       assert.equal(waits.length, 1);
+    });
+  });
+}
+
+for (const stage of ["preparing", "rollover"]) {
+  test(`日程変更E2Eは未完了の所有runだけを再deploy: ${stage}`, async () => {
+    let reads = 0;
+    let deploys = 0;
+    await withClient({ env: ENV, auditImpl: async () => {},
+      deployImpl: async () => { deploys += 1; return { ok: true, status: 0 }; },
+      fetchImpl: async () => {
+        const status = redeployStatus();
+        status.scenarios = { schedule_features: { present: true, dirty: true, run_id: RUN_ID, stage } };
+        if (++reads >= 2) { status.worker_version.id_sha256 = "d".repeat(64); }
+        return jsonResponse(status);
+      },
+    }, async client => {
+      const result = parseToolResult(await client.callTool({ name: "deploy_e2e", arguments: {
+        run_id: RUN_ID, confirmation: `deploy:ie-event-bot-e2e:${RUN_ID}`,
+        previous_version_sha256: "c".repeat(64),
+      } }));
+      const expectedDeploy = stage === "preparing";
+      assert.equal(result.ok, expectedDeploy);
+      assert.equal(deploys, expectedDeploy ? 1 : 0);
+      if (expectedDeploy) { assert.equal(result.version_sha256, "d".repeat(64)); }
+      else { assert.equal(result.error, "redeploy_checkpoint_mismatch"); }
     });
   });
 }

@@ -262,6 +262,15 @@ def _google_origin_discord_event_id(event: dict) -> str | None:
     return None
 
 
+def _log_notion_http_failure(operation: str, status: int) -> None:
+    """Cronで失敗した操作を、予定IDやAPI応答本文を含めずに記録する。"""
+    print(json.dumps({
+        "event": "google_apply_notion_request_failed",
+        "operation": operation,
+        "http_status": status,
+    }))
+
+
 async def _notion_query_by_google_event_id(env, db_id: str, google_event_id: str):
     """GoogleイベントID一致で Notion ページを1件検索する。"""
     if not db_id or not google_event_id:
@@ -284,7 +293,9 @@ async def _notion_query_by_google_event_id(env, db_id: str, google_event_id: str
         },
     )
     # 読み取り
-    if int(response.status) != 200:
+    status = int(response.status)
+    if status != 200:
+        _log_notion_http_failure("query_by_google_id", status)
         raise RuntimeError("notion_google_query_failed")
     data = json.loads(await response.text() or "{}")
     results = data.get("results") or []
@@ -312,7 +323,9 @@ async def _notion_query_by_message_id(env, db_id: str, message_id: str):
         },
     )
     # 読み取り
-    if int(response.status) != 200:
+    status = int(response.status)
+    if status != 200:
+        _log_notion_http_failure("query_by_message_id", status)
         raise RuntimeError("notion_message_query_failed")
     data = json.loads(await response.text() or "{}")
     results = data.get("results") or []
@@ -329,9 +342,11 @@ async def _notion_get_page(env, page_id: str):
         {"method": "GET", "headers": _notion_headers(env)},
     )
     # 読み取り
-    if int(response.status) == 404:
+    status = int(response.status)
+    if status == 404:
         return None
-    if int(response.status) != 200:
+    if status != 200:
+        _log_notion_http_failure("page_read", status)
         raise RuntimeError("notion_page_read_failed")
     data = json.loads(await response.text() or "{}")
     return data if data.get("id") else None
@@ -471,10 +486,12 @@ async def _notion_create_event(
 
 
 async def _notion_archive_page(env, page: dict):
-    """Notion ページを archived=true に更新(削除)する。"""
+    """Notion ページをゴミ箱に移し、移動済みなら完了として扱う。"""
     page_id = (page or {}).get("id")
     if not page_id:
         return False
+    if page.get("archived") is True or page.get("in_trash") is True:
+        return True
     # Notion API リクエスト
     response = await fetch(
         f"https://api.notion.com/v1/pages/{page_id}",
@@ -484,7 +501,11 @@ async def _notion_archive_page(env, page: dict):
             "body": json.dumps({"archived": True}, ensure_ascii=False),
         },
     )
-    return int(response.status) in (200, 201)
+    status = int(response.status)
+    if status not in (200, 201):
+        _log_notion_http_failure("page_archive", status)
+        return False
+    return True
 
 
 async def _discord_api_request(env, method: str, path: str, payload=None):

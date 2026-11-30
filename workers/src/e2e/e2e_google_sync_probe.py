@@ -134,6 +134,24 @@ def _page_owned(env, page, slot):
     )
 
 
+async def _prearchive_cancelled_page(env, owner, slot):
+    """対応表を残したまま、取消前に所有ページをゴミ箱へ移す。"""
+    page_id = slot.get("notion_page_id")
+    if not isinstance(page_id, str) or not page_id:
+        raise GoogleStateError("google_sync_cancel_page_owner_mismatch")
+    page_path = f"/pages/{quote(page_id, safe='')}"
+    status, page = await notion_request(env, owner["stages"], {}, "google_sync_cancel_page_read", "GET", page_path)
+    if (status != 200 or not _page_owned(env, page, slot) or page.get("id") != page_id
+            or page.get("archived") or page.get("in_trash")):
+        raise GoogleStateError("google_sync_cancel_page_owner_mismatch")
+    status, page = await notion_request(
+        env, owner["stages"], {}, "google_sync_cancel_page_archive", "PATCH", page_path, {"archived": True},
+    )
+    if (status != 200 or not _page_owned(env, page, slot) or page.get("id") != page_id
+            or not (page.get("archived") or page.get("in_trash"))):
+        raise GoogleStateError("google_sync_cancel_page_archive_failed")
+
+
 def _discord_owned(env, event, owner, slot):
     event_id = slot.get("discord_event_id")
     if _discord_event_is_owned(
@@ -869,6 +887,8 @@ async def _phase(env, store, run_id, phase, invoke):
         if owner["step"] == 3 and not (owner.get("notion_query_retry") or owner.get("notion_create_retry") or owner.get("notion_writeback_retry")):
             slot["delete_attempted"] = True
             await _save(store, owner)
+            if not owner.get("full_apply"):
+                await _prearchive_cancelled_page(env, owner, slot)
             status, _ = await _google_request(
                 "DELETE", path + "?sendUpdates=none", token
             )

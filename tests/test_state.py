@@ -45,6 +45,39 @@ def test_json_round_trip_avoids_unchanged_write() -> None:
     assert len(kv.put_calls) == 1
 
 
+def test_notion_schedule_state_reads_its_own_writes_until_kv_catches_up(monkeypatch) -> None:
+    baseline = "sync:notion_schedule_baseline:page"
+    notice = "sync:notion_schedule_notice:page"
+    sleeps = []
+
+    class DelayedKV(MemoryKV):
+        async def get(self, key: str) -> str | None:
+            return None
+
+        async def put(self, key: str, value: str) -> None:
+            if key == notice and value == "null" and not sleeps:
+                raise RuntimeError("Workers KV PUT failed: 429")
+            await super().put(key, value)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    kv = DelayedKV()
+    store = StateStore(SimpleNamespace(STATE_KV=kv))
+    monkeypatch.setattr(state_module.asyncio, "sleep", sleep)
+
+    async def sync_phases():
+        await store.put_json_if_changed(baseline, {"date": "2099-12-01"})
+        await store.put_json_if_changed(notice, {"date": "2099-12-01"})
+        assert await store.get_json(baseline) == await store.get_json(notice) == {"date": "2099-12-01"}
+        assert await store.put_json_if_changed(notice, None)
+        assert await store.get_json(notice) is None
+
+    run(sync_phases())
+    assert sleeps == [1]
+    assert kv.data[notice] == "null"
+
+
 def test_google_message_dedupe_uses_kv_without_durable_object() -> None:
     store = StateStore(SimpleNamespace(STATE_KV=MemoryKV()))
 

@@ -23,6 +23,8 @@ _LEGACY_E2E_MANIFEST_KEYS = {
     "discord": "e2e:discord_crud",
     "notion": "e2e:notion_crud",
 }
+_NOTION_BASELINE_PREFIX = "sync:notion_schedule_baseline:"
+_NOTION_NOTICE_PREFIX = "sync:notion_schedule_notice:"
 
 
 def _bool_env(value: str | None, default: bool = False) -> bool:
@@ -48,6 +50,7 @@ class StateStore:
 
     def __init__(self, env):
         self.env = env
+        self._notion_schedule_writes: dict[str, str] = {}
 
     def enabled(self) -> bool:
         """STATE_KV バインディングの有無を返す。"""
@@ -94,6 +97,8 @@ class StateStore:
 
     async def get_text(self, key: str) -> str | None:
         """KV から文字列を取得し、未設定値と空文字は None として扱う。"""
+        if key in self._notion_schedule_writes:
+            return self._notion_schedule_writes[key]
         kv = self._kv()
         if kv is None:
             return None
@@ -111,8 +116,22 @@ class StateStore:
         if kv is None:
             return
         text = str(value)
+        if key.startswith(_NOTION_NOTICE_PREFIX):
+            try:
+                await kv.put(key, text)
+            except Exception as exc:
+                if "429" not in str(exc):
+                    raise
+                # 受付と通知への引き継ぎが同じ秒に完了した場合のKV書込み制限。
+                await asyncio.sleep(1)
+                await kv.put(key, text)
+            self._notion_schedule_writes[key] = text
+            return
         if key not in _JOB_WRITE_KEYS:
             await kv.put(key, text)
+            if key.startswith(_NOTION_BASELINE_PREFIX):
+                # 同じ同期内のGoogle・Notion・Discord処理には直前に保存した日時を使う。
+                self._notion_schedule_writes[key] = text
             return
         # 外部通知やarchiveは再実行せず、応答喪失時も同じ値だけを再保存する。
         for attempt in range(_JOB_WRITE_ATTEMPTS):

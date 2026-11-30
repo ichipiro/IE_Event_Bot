@@ -37,6 +37,7 @@ class Scenario:
         self.worker.env = self.env
         self.google, self.pages, self.discord = {}, {}, {}
         self.calls = []
+        self.archive_calls = []
         self.fail_create = False
         self.fail_delete = False
         self.hide_lists = False
@@ -159,6 +160,8 @@ class Scenario:
             if page_id not in self.pages:
                 return Response("{}", status=404)
             if method == "PATCH":
+                if payload.get("archived") is True:
+                    self.archive_calls.append(page_id)
                 self.pages[page_id]["properties"].update(payload.pop("properties", {}))
                 self.pages[page_id].update(payload)
             return Response(json.dumps(self.pages[page_id]))
@@ -221,6 +224,9 @@ def test_all_phases_and_cleanup_preserve_unrelated_state(monkeypatch):
         assert status == 200 and payload["status"] == expected, payload
     assert len(test.discord) == 1
     assert len([p for p in test.pages.values() if p.get("archived")]) == 1
+    owner = test.owner()
+    assert owner["stages"]["google_sync_cancel_page_archive"] == 200
+    assert test.archive_calls == [owner["fixtures"][0]["notion_page_id"]]
     assert test.call("cleanup")[0] == 200
     assert test.owner()["outcome"] == "passed"
     assert not test.discord and all(p.get("archived") for p in test.pages.values())

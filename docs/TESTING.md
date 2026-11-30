@@ -422,7 +422,7 @@ MCPは `trigger_sync(scenario="sync_faults", sync_phase="prepare" / "advance" / 
 | verify | 別HTTPで6つのKV値のhash、cursor期待値、queue、対応表、所有予定・ページ・Discordイベントを照合 |
 | advance → drained | 前段階の検証済み状態を再確認し、上限2件で残件を消化。重複取得された予定の更新は通常処理に従う |
 | advance → updated | 先頭の所有Google予定の説明を更新し、通常差分取得・適用からNotion・Discordへの反映を確認 |
-| advance → deleted | 同じ所有Google予定を削除し、通常取得のcancelledからNotion archive・Discord削除・対応表除去を確認 |
+| advance → deleted | 対応表を残したまま所有Notionページを先にゴミ箱へ移し、同じGoogle予定を削除する。通常取得のcancelledからDiscord削除・対応表除去・差分取得位置の前進を確認 |
 | advance → retry_pending | 残った所有Google予定の説明を更新。Notion反映後、所有Discord予定へ `scheduled_start_time="not-a-date"` のPATCHを1回送り、HTTP 400・code 50035を必須とする。通常dispatchの500・残件1件・cursor/最終成功時刻の不変・Notion更新済み/Discord旧内容を確認 |
 | advance → retried | 通常取得後の入力を空にして保存queueだけを通常適用へ渡し、同じNotion/Discord IDへの反映・残件0・成功結果を確認 |
 | cleanup | Google予定・Notionページ・Discord予定の所有を再確認して回収し、run別KVの固定6キーを削除 |

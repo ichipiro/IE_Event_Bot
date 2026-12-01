@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.1...v0.9.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **sync:** 開始済み予定による反映キューの滞留を防ぐ ([dcfe2eb](https://github.com/ichipiro/IE_Event_Bot/commit/dcfe2eb764129a1e9360ac90872a5b9582ed883f))
+* **sync:** 開始済み予定による反映キューの滞留を防ぐ ([b8e5563](https://github.com/ichipiro/IE_Event_Bot/commit/b8e556332acf6cd2aaafa9e7b28c4eb318334fa3))
+
 ## [0.9.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.0...v0.9.1) (2026-12-01)
 
 

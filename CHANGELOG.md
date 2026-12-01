@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.0...v0.9.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **workers:** 本番のGoogleカレンダーIDを更新する ([550d39e](https://github.com/ichipiro/IE_Event_Bot/commit/550d39e4cd3ea839b8d9ba50eb776fc643f761c9))
+* **workers:** 本番のGoogleカレンダーIDを更新する ([17b510c](https://github.com/ichipiro/IE_Event_Bot/commit/17b510c4db84f4cd217877c9a39aa916f9055b68))
+
 ## [0.9.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.2...v0.9.0) (2026-12-01)
 
 

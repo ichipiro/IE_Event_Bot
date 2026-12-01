@@ -113,7 +113,7 @@ def _parse_google_event_times(event: dict):
         if date_time:
             dt = _parse_rfc3339(date_time)
             if dt:
-                return dt
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
         if date_only:
             try:
                 d = datetime.strptime(date_only, "%Y-%m-%d") # datetime変換
@@ -215,12 +215,11 @@ def _resolve_discord_event_id_for_google_event(
     2) KV の gcal_discord_map
     """
     prop_message_id = _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID")
-    notion_discord_id = _notion_extract_rich_text(notion_page, prop_message_id)
-    if notion_discord_id:
-        return notion_discord_id
-    fallback_discord_id = _notion_extract_rich_text(fallback_page, prop_message_id)
-    if fallback_discord_id:
-        return fallback_discord_id
+    for page in (notion_page, fallback_page):
+        notion_discord_id = _notion_extract_rich_text(page, prop_message_id)
+        # Discord 連携前の Notion ページでは、検索用に Google ID を保存している。
+        if notion_discord_id and notion_discord_id != google_event_id:
+            return notion_discord_id
     mapped_id = str((gcal_discord_map or {}).get(google_event_id) or "").strip()
     return mapped_id or None
 
@@ -526,13 +525,15 @@ async def _discord_api_request(env, method: str, path: str, payload=None):
         },
     )
     # 読み取り
-    if method.upper() == "DELETE" and int(response.status) == 404:
+    status = int(response.status)
+    if method.upper() == "DELETE" and status == 404:
         # 前回の削除成功後に状態保存が失敗していても、取消を完了できる。
         return {}
-    if int(response.status) >= 400:
+    if status >= 400:
+        print(json.dumps({"event": "google_apply_discord_request_failed", "method": method, "http_status": status}))
         return None
     text = await response.text()
-    if int(response.status) == 204 or not text:
+    if status == 204 or not text:
         return {}
     try:
         return json.loads(text)
@@ -673,16 +674,9 @@ ws    Discord ID(message_id / mapped_id) 探索順:
     google_event_id = str((event or {}).get("id") or "")
     if not google_event_id:
         return None
-    prop_message_id = _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID")
-    # notion_page から message_id を読む
-    notion_discord_id = _notion_extract_rich_text(notion_page, prop_message_id)
-    # もし取れなければ fallback_page から読む
-    if not notion_discord_id:
-        notion_discord_id = _notion_extract_rich_text(fallback_page, prop_message_id)
-    # Google イベントIDをキーにして、対応する Discord イベントID を gcal_discord_map から取得
-    mapped_id = str(gcal_discord_map.get(google_event_id) or "")
-    # 無ければ None
-    discord_event_id = notion_discord_id or mapped_id or None
+    discord_event_id = _resolve_discord_event_id_for_google_event(
+        env, google_event_id, notion_page, fallback_page, gcal_discord_map,
+    )
 
     # 同期時にGoogle側で削除されていたらDiscord側も削除
     if (event or {}).get("status") == "cancelled":
@@ -943,7 +937,7 @@ async def apply_google_events(
             event_url = (event or {}).get("htmlLink")
             location = (event or {}).get("location")
             creator_id = str((((event or {}).get("creator") or {}).get("email")) or "unknown")
-            _start_dt, end_dt = _parse_google_event_times(event)
+            start_dt, end_dt = _parse_google_event_times(event)
             now_utc = datetime.now(timezone.utc)
             # すでに終わったイベントは内部ページ新規作成しない
             skip_internal_create = page is None and end_dt is not None and end_dt.astimezone(timezone.utc) <= now_utc
@@ -1012,13 +1006,16 @@ async def apply_google_events(
             if external_db and not exclude_external:
                 # 既存ページがある場合は更新
                 if external_page:
+                    external_message_id = _notion_extract_rich_text(
+                        external_page, _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID"),
+                    )
                     ext_ok = await _notion_update_event(
                         env,
                         external_page["id"],
                         name=name,
                         content=content,
                         date_prop=date_prop,
-                        message_id=google_event_id,
+                        message_id=None if external_message_id else google_event_id,
                         google_event_id=google_event_id,
                     )
                     if not ext_ok:
@@ -1062,6 +1059,12 @@ async def apply_google_events(
                   and (ack_pending or (not applied_hash and private.get(DISCORD_CONTENT_HASH) == content_hash))):
                 # Discordへ反映済みの内容だけを省略し、Googleの実編集は通常適用する。
                 discord_event_id = str(gcal_discord_map[google_event_id])
+            elif (start_dt is not None and start_dt <= datetime.now(timezone.utc)
+                    and not _resolve_discord_event_id_for_google_event(
+                        env, google_event_id, page, external_page, gcal_discord_map,
+                    )):
+                # Discord に対応するイベントがなければ、開始済みの予定は新規作成しない。
+                discord_event_id = None
             # そうでなければ Googleイベントを Discord 側へ作成または更新
             else:
                 # 所有資源E2Eでは、この呼出しだけ固定失敗を注入できる。
@@ -1101,8 +1104,8 @@ async def apply_google_events(
             if "too many subrequests" in detail.lower():
                 errors.append(f"subrequests_exceeded:{google_event_id}")
                 retry_events.append(event)
-                # 件数上限内でも、未着手の後続イベントは次回へ残す。
-                retry_events.extend(target_events[index + 1:])
+                # 未着手の予定は元の順序のまま、失敗した予定より先に処理する。
+                remaining_events = target_events[index + 1:] + remaining_events
                 break
             errors.append(f"exception:{google_event_id}:{type(exc).__name__}")
 
@@ -1112,7 +1115,7 @@ async def apply_google_events(
     # 次回のためにマップとキューを保存
     gcal_notion_map["internal"] = internal_map
     gcal_notion_map["external"] = external_map
-    next_queue = retry_events + remaining_events
+    next_queue = remaining_events + retry_events
     pending_events = len(next_queue)
     if state.enabled():
         await state.set_gcal_discord_map(gcal_discord_map)

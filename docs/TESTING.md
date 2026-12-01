@@ -403,7 +403,7 @@ MCPは `trigger_sync(scenario="sync_faults", sync_phase="prepare" / "advance" / 
 [test_google_sync_pipeline.py](../tests/test_google_sync_pipeline.py) は通常 `_run_sync_dispatch`、`run_google_delta_fetch`、`apply_google_events`、`StateStore` を通す。Google HTTP応答、認証token取得、Notion API補助関数、Discord API境界だけを代替し、DOはローカルで実ロジックを使う。各呼出しで `StateStore` を作り直す。
 
 - 2ページを取得し、上限1件で残件を保存する。次回の2分重複範囲のquery、残件消化、Notion・Discord対応表、同じIDでの更新、取消時のarchive・削除・対応表除去、cursor更新を照合する。
-- Notion照会の固定例外でcursorを進めず、失敗分を未処理分より先に再試行する。
+- Notion照会の固定例外ではcursorを保持し、次の実行で未処理分を先に進めてから失敗分を再試行する。
 - Googleの2ページ目が503なら、1ページ目も適用せず、cursor・対応表・queueを更新しない。
 
 3ケースは通常経路の接続確認である。実サービス用の所有・回収は以下のシナリオへ実装した。全Calendarの実取得、外部DB、全APIの部分失敗、古いqueueと新しい同一イベントの競合、実KV伝播は未検証で、[E2E-PLAN.md](e2e/E2E-PLAN.md) 項目4は継続中である。

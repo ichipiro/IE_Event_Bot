@@ -115,19 +115,23 @@ def test_subrequest_limit_keeps_unattempted_events(monkeypatch):
     original = apply.fetch
 
     async def failing(url, options=None):
-        if url.endswith("/query"):
+        body = json.loads((options or {}).get("body") or "{}")
+        target = body.get("filter", {}).get("rich_text", {}).get("equals")
+        if url.endswith("/query") and target == sources[1]["id"]:
             raise RuntimeError("Too many subrequests")
         return await original(url, options)
 
     monkeypatch.setattr(apply, "fetch", failing)
     status, result = dispatch(scenario)
-    assert status == 500 and result["google_apply"]["processed"] == 1
-    assert json.loads(scenario.env.STATE_KV.data[QUEUE]) == sources
+    assert status == 500 and result["google_apply"]["processed"] == 2
+    assert result["google_apply"]["errors"] == ["subrequests_exceeded:second"]
+    assert json.loads(scenario.env.STATE_KV.data[QUEUE]) == [sources[2], sources[3], sources[1]]
+    assert len(scenario.pages) == len(scenario.discord) == 1
+
     monkeypatch.setattr(apply, "fetch", original)
     scenario.google.clear()
     assert dispatch(scenario)[0] == 200
-    assert json.loads(scenario.env.STATE_KV.data[QUEUE]) == [sources[-1]]
-    assert dispatch(scenario)[0] == 200
+    assert json.loads(scenario.env.STATE_KV.data[QUEUE]) == []
     assert len(scenario.pages) == len(scenario.discord) == 4
 
 

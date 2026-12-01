@@ -158,21 +158,40 @@ def test_paginated_fetch_queue_drain_update_and_delete(monkeypatch):
     assert pipeline.kv.data[CURSOR] == cancelled["updated"]
 
 
-def test_apply_exception_keeps_cursor_and_retries_before_remainder(monkeypatch):
+def test_apply_exception_keeps_cursor_and_allows_remainder_to_progress(monkeypatch):
     pipeline = Pipeline(monkeypatch)
     pipeline.kv.data[CURSOR] = "2099-01-01T11:00:00Z"
     first, second = event("first"), event("second")
-    pipeline.fail_query = True
+    blocked = True
+    original_query = apply._notion_query_by_google_event_id
+
+    async def fail_first(env, database, event_id):
+        if blocked and event_id == first["id"]:
+            raise RuntimeError("injected_query_failure")
+        return await original_query(env, database, event_id)
+
+    monkeypatch.setattr(apply, "_notion_query_by_google_event_id", fail_first)
     status, result = pipeline.run((200, {"items": [first, second]}))
     assert status == 500 and result["google_apply"]["pending_events"] == 2
     assert pipeline.kv.data[CURSOR] == "2099-01-01T11:00:00Z"
-    assert json.loads(pipeline.kv.data[QUEUE]) == [first, second]
+    assert json.loads(pipeline.kv.data[QUEUE]) == [second, first]
     assert not pipeline.pages and not pipeline.discord
+
     status, result = pipeline.run((200, {"items": [first, second]}))
     assert status == 200 and result["google_apply"]["pending_events"] == 1
-    assert set(pipeline.pages) == {"page-first"}
-    assert json.loads(pipeline.kv.data[QUEUE]) == [second]
-    assert pipeline.kv.data[CURSOR] == first["updated"]
+    assert set(pipeline.pages) == {"page-second"}
+    assert json.loads(pipeline.kv.data[QUEUE]) == [first]
+    assert pipeline.kv.data[CURSOR] == second["updated"]
+
+    status, result = pipeline.run((200, {"items": []}))
+    assert status == 500 and result["google_apply"]["pending_events"] == 1
+    assert json.loads(pipeline.kv.data[QUEUE]) == [first]
+
+    blocked = False
+    status, result = pipeline.run((200, {"items": []}))
+    assert status == 200 and result["google_apply"]["pending_events"] == 0
+    assert set(pipeline.pages) == {"page-first", "page-second"}
+    assert set(pipeline.discord) == {"discord-first", "discord-second"}
 
 
 def test_second_page_error_does_not_apply_or_advance_cursor(monkeypatch):

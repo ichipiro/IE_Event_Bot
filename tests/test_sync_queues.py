@@ -13,7 +13,7 @@ def run(coroutine):
     return asyncio.run(coroutine)
 
 
-def test_google_apply_retries_failure_before_remaining_events(monkeypatch) -> None:
+def test_google_apply_retries_failure_after_remaining_events(monkeypatch) -> None:
     async def fail_query(env, database_id, google_event_id):
         raise RuntimeError("temporary failure")
 
@@ -39,7 +39,7 @@ def test_google_apply_retries_failure_before_remaining_events(monkeypatch) -> No
     assert result["processed"] == 1
     assert result["pending_events"] == 2
     assert isinstance(queue, list)
-    assert [event["id"] for event in queue] == ["google-1", "google-2"]
+    assert [event["id"] for event in queue] == ["google-2", "google-1"]
 
 
 def test_google_apply_processes_saved_queue_on_next_run(monkeypatch) -> None:

@@ -55,11 +55,12 @@ def test_actual_writeback_response_retains_queue_then_recovers(monkeypatch):
     first_ids = [(s.get("notion_page_id"), s.get("discord_event_id")) for s in test.owner()["fixtures"]]
     assert test.call("advance")[0] == 200
     assert test.rejections == 1
-    assert all(test.env.STATE_KV.data[k] == before[k] for k in (KEYS[0], KEYS[3], KEYS[4]))
+    assert all(test.env.STATE_KV.data[k] == before[k] for k in (KEYS[0], KEYS[4]))
+    failed, unattempted = json.loads(before[KEYS[3]])
+    assert json.loads(test.env.STATE_KV.data[KEYS[3]]) == [unattempted, failed]
     assert len(test.pages) == len(test.discord) == 2
     partial_ids = [(s.get("notion_page_id"), s.get("discord_event_id")) for s in test.owner()["fixtures"]]
-    pending_id = json.loads(before[KEYS[3]])[0]["id"]
-    failed_slot = next(s for s in test.owner()["fixtures"] if s["google_event_id"] == pending_id)
+    failed_slot = next(s for s in test.owner()["fixtures"] if s["google_event_id"] == failed["id"])
     assert probe._property_text(test.pages[failed_slot["notion_page_id"]], "メッセージID", "rich_text") == ""
     assert test.call("advance")[0] == 409
     assert test.call("verify")[0] == 200

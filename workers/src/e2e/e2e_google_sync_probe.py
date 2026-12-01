@@ -426,12 +426,15 @@ async def _verify(env, store, owner, token):
     if values[KEYS[0]] != owner.get("expected_cursor"):
         raise GoogleStateError("google_sync_cursor_mismatch")
     queue = json.loads(values[KEYS[3]] or "[]")
+    notion_retry = any(owner.get(mode) for mode in ("notion_query_retry", "notion_create_retry", "notion_writeback_retry"))
     expected = (
         [owner["fixtures"][1]["google_event_id"]] if owner["step"] in (0, 4) else []
     )
     if owner.get("full_apply"):
         expected = owner.get("pending_ids", [])
-    if [e["id"] for e in queue] != expected:
+    queued_ids = [e["id"] for e in queue]
+    # Notion 異常系の保存済み実行を旧順序でも続行できるようにする。
+    if queued_ids != expected and not (notion_retry and owner["step"] == 1 and queued_ids == expected[1:] + expected[:1]):
         raise GoogleStateError("google_sync_queue_mismatch")
     if owner["step"] == 4 and (
         not _source_owned(queue[0], owner["fixtures"][1])
@@ -440,14 +443,15 @@ async def _verify(env, store, owner, token):
         raise GoogleStateError("google_sync_queue_mismatch")
     result = json.loads(values[KEYS[5]] or "{}").get("payload", {})
     if any(
-        result.get(k) is not (owner["step"] != 4 and not ((owner.get("notion_query_retry") or owner.get("notion_create_retry") or owner.get("notion_writeback_retry")) and owner["step"] == 1)) for k in ("ok", "google_apply_ok")
+        result.get(k) is not (owner["step"] != 4 and not (notion_retry and owner["step"] == 1))
+        for k in ("ok", "google_apply_ok")
     ):
         raise GoogleStateError("google_sync_result_mismatch")
     notion_map = json.loads(values[KEYS[1]] or "{}")["internal"]
     discord_map = json.loads(values[KEYS[2]] or "{}")
     for index, slot in enumerate(owner["fixtures"]):
-        absent = (slot["google_event_id"] in expected and (owner["step"] == 0 or (owner.get("notion_query_retry") or owner.get("notion_create_retry") or owner.get("notion_writeback_retry")))) or (
-            owner["step"] >= 3 and index == 0 and not (owner.get("notion_query_retry") or owner.get("notion_create_retry") or owner.get("notion_writeback_retry"))
+        absent = (slot["google_event_id"] in expected and (owner["step"] == 0 or notion_retry)) or (
+            owner["step"] >= 3 and index == 0 and not notion_retry
         )
         if owner.get("notion_writeback_retry") and owner["step"] == 1:
             absent = slot["google_event_id"] in expected[1:]

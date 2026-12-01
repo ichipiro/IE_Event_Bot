@@ -682,6 +682,7 @@ def test_unmanaged_mutating_routes_are_hidden(monkeypatch) -> None:
     for path in (
         "/admin/google-token",
         "/admin/gcal/watch/ensure",
+        "/admin/discord/calendar/register",
         "/admin/migration-status",
         "/gcal/webhook",
     ):

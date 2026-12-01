@@ -206,6 +206,7 @@ _BLOCKED_APPLICATION_WRITE_PATHS = frozenset(
     {
         "/admin/google-token",
         "/admin/gcal/watch/ensure",
+        "/admin/discord/calendar/register",
         "/gcal/webhook",
         "/admin/migration-status",
     }

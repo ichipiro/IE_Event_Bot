@@ -55,6 +55,7 @@ StateStore
 - `GET|POST /sync/discord-notion`
 - `POST /admin/google-token`
 - `POST /admin/gcal/watch/ensure`
+- `POST /admin/discord/calendar/register`（本番 Worker）
 - `GET /admin/migration-status`
 - `GET|POST /jobs/qa-check`
 - `GET|POST /jobs/reminder`
@@ -64,6 +65,17 @@ StateStore
 一部ルートはコード上で HTTP メソッドを厳密に限定していない。クライアントは上記の意図されたメソッドを使用する。
 
 `/sync/*`、`/admin/*`、`/jobs/*` は `INTERNAL_API_TOKEN` が未設定でも拒否する。`/gcal/webhook` は Bearer 認可ではなく、Google watch に設定した `GCAL_WEBHOOK_TOKEN` と受信した `X-Goog-Channel-Token` を照合する。
+
+`POST /admin/discord/calendar/register` は `Authorization: Bearer <INTERNAL_API_TOKEN>` で認可する。リクエスト本文は不要。Worker に設定した `DISCORD_TOKEN`、`DISCORD_APPLICATION_ID`、`DISCORD_GUILD_ID` で、指定サーバーの `/calendar` だけを登録・更新する。E2E は `/admin/e2e/calendar/register` を使う。
+
+| HTTP ステータス | 結果 |
+| --- | --- |
+| `200` | 登録・更新成功。`{"ok":true,"command":"calendar","command_id":"<Discord コマンド ID>"}` |
+| `401` | 管理 API の Bearer 認可失敗 |
+| `405` | メソッドが `POST` 以外 |
+| `502` | Discord API への通信・登録失敗、または応答が不正 |
+| `503` | Worker の登録用設定が未設定または不正 |
+| `504` | Discord API の呼び出しがタイムアウト |
 
 ## 同期フロー
 

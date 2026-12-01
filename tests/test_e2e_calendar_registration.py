@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from workers import Response
 
+import discord_calendar_registration
 from discord_calendar_data import CalendarReadError
 from entry import Default as ApplicationWorker
 from e2e import e2e_calendar_registration
@@ -73,7 +74,7 @@ def test_registers_calendar_for_the_configured_guild(worker, monkeypatch, discor
             return Response(json.dumps(_application()))
         return _command_response(discord_status)
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 
@@ -115,7 +116,7 @@ def test_repairs_missing_or_same_origin_endpoint_once(worker, monkeypatch, activ
             return Response(json.dumps(metadata))
         return _command_response()
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     first = asyncio.run(worker.fetch(register_request()))
     second = asyncio.run(worker.fetch(register_request()))
@@ -140,7 +141,7 @@ def test_discord_application_mismatch_is_not_patched_or_registered(worker, monke
         assert url == APPLICATION_URL and options["method"] == "GET"
         return Response(json.dumps(_application(**metadata)))
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 
@@ -156,7 +157,7 @@ def test_does_not_register_if_discord_rejects_endpoint_repair(worker, monkeypatc
         assert options["method"] == "PATCH"
         return Response("unexpected response details", status=400)
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 
@@ -170,7 +171,7 @@ def test_insecure_worker_url_does_not_repair_endpoint(worker, monkeypatch):
     async def discord(*args, **kwargs):
         pytest.fail("Discord API を呼び出した")
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request(url=REGISTER_URL.replace("https:", "http:"))))
 
@@ -212,7 +213,7 @@ def test_discord_rejection_only_returns_status(worker, monkeypatch, discord_stat
             return Response(json.dumps(_application()))
         return Response("test-bot-token", status=discord_status)
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 
@@ -228,7 +229,7 @@ def test_invalid_public_key_prevents_registration(worker, monkeypatch):
     async def discord(*args, **kwargs):
         pytest.fail("Discord API を呼び出した")
 
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 
@@ -247,7 +248,7 @@ def test_unreadable_manual_database_prevents_registration(worker, monkeypatch):
         pytest.fail("Notion の確認前に Discord API を呼び出した")
 
     monkeypatch.setattr(e2e_calendar_registration, "read_internal_month", read_calendar)
-    monkeypatch.setattr(e2e_calendar_registration, "fetch", discord)
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
 
     response = asyncio.run(worker.fetch(register_request()))
 

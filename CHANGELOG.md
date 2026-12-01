@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.2...v0.9.0) (2026-12-01)
+
+
+### Features
+
+* **discord:** 本番のカレンダーコマンド登録APIを追加する ([696b443](https://github.com/ichipiro/IE_Event_Bot/commit/696b4431e769f5e483875b24184f79b005a6fb95))
+* **discord:** 本番のカレンダーコマンド登録APIを追加する ([895d5ec](https://github.com/ichipiro/IE_Event_Bot/commit/895d5ecafd0297b91a3c0447c9133661beb678b3))
+
 ## [0.8.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.8.1...v0.8.2) (2026-11-30)
 
 

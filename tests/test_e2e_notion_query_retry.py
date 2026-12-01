@@ -55,7 +55,9 @@ def test_actual_query_response_retains_queue_then_recovers(monkeypatch):
     first_ids = [(s.get("notion_page_id"), s.get("discord_event_id")) for s in test.owner()["fixtures"]]
     assert test.call("advance")[0] == 200
     assert test.rejections == 1
-    assert all(test.env.STATE_KV.data[k] == before[k] for k in KEYS[:-1])
+    assert all(test.env.STATE_KV.data[k] == before[k] for k in (KEYS[0], KEYS[1], KEYS[2], KEYS[4]))
+    failed, unattempted = json.loads(before[KEYS[3]])
+    assert json.loads(test.env.STATE_KV.data[KEYS[3]]) == [unattempted, failed]
     assert len(test.pages) == len(test.discord) == 1
     assert test.call("advance")[0] == 409
     assert test.call("verify")[0] == 200

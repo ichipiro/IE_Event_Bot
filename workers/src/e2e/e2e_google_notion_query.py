@@ -107,9 +107,10 @@ async def apply_phase(env, store, owner, token, invoke):
         raise GoogleStateError(f"{prefix}_dispatch_mismatch")
     if failing:
         expected_error = f"notion_internal_create_failed:{queue[0]['id']}" if creating else f"exception:{queue[0]['id']}:RuntimeError"
-        preserved = (KEYS[0], KEYS[3], KEYS[4]) if writeback else KEYS[:-1]
+        preserved = (KEYS[0], KEYS[4]) if writeback else (KEYS[0], KEYS[1], KEYS[2], KEYS[4])
         if (rejected != 1 or applied.get("error_count") != 1
                 or applied.get("errors") != [expected_error]
+                or json.loads(after[KEYS[3]] or "[]") != queue[1:] + queue[:1]
                 or any(before[k] != after[k] for k in preserved)):
             raise GoogleStateError(f"{prefix}_failure_state_mismatch")
         if writeback:

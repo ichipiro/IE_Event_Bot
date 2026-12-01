@@ -71,6 +71,8 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
   - Google access token を KV キャッシュへ手動登録
 - `POST /admin/gcal/watch/ensure`
   - watch を ensure（必要時のみ register/renew）
+- `POST /admin/discord/calendar/register`
+  - 本番 Worker に設定した Discord サーバーの `/calendar` を登録・更新
 - `GET /admin/migration-status`
   - 設定・状態・最終結果を診断表示
   - `?include_checks=1` で外部接続テストを追加
@@ -114,13 +116,24 @@ Google カレンダーから同期する繰り返し予定は、シリーズご�
 1. 対象サーバーに Bot をインストールします。アプリのインストールには `applications.commands` スコープが必要で、`bot` スコープに含まれます。[Discord のコマンド認可](https://docs.discord.com/developers/interactions/application-commands#authorizing-your-application)
 2. Discord Developer Portal の **General Information** で確認した **Public Key** を、対象 Worker のデプロイ設定で `DISCORD_APPLICATION_PUBLIC_KEY` に設定します。Worker は既存の `DISCORD_GUILD_ID` を対象サーバーに使います。公開キーが空の場合は受付が無効です。[Discord のアプリ設定](https://docs.discord.com/developers/quick-start/getting-started)
 3. Worker 反映後、同じ Discord アプリの **Interactions Endpoint URL** を `https://<worker-domain>/discord/interactions` に設定します。[Discord のエンドポイント設定](https://docs.discord.com/developers/interactions/overview#setting-up-an-endpoint)
-4. E2E の登録は、GitHub Actions の **E2E Staging** で `deploy-and-register-calendar` を手動実行します。E2E Worker の `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、指定サーバーの `/calendar` を新規登録または更新します。`wrangler.e2e.jsonc` の `vars` にないダッシュボード設定はデプロイ時に保持します。[Discord のサーバー限定コマンド登録](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command)
+4. 本番では、デプロイ後に `POST /admin/discord/calendar/register` を呼び出します。Worker に設定済みの `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、対象サーバーの `/calendar` を登録・更新します。リクエスト本文は不要です。
 
-   端末から登録する場合は、実行環境に `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を設定してリポジトリルートで次のコマンドを実行します。
+   本番の `INTERNAL_API_TOKEN` を安全に設定済みの端末から実行します。`<worker-domain>` は本番 Worker のホスト名に置き換えます。
 
    ```bash
-   node tools/register_discord_calendar.mjs
+   printf 'Authorization: Bearer %s\n' "$INTERNAL_API_TOKEN" |
+     curl -sS --fail-with-body --request POST --header @- \
+       'https://<worker-domain>/admin/discord/calendar/register'
    ```
+
+   成功時は `200` と `{"ok":true,"command":"calendar","command_id":"<Discord コマンド ID>"}` が返ります。
+5. E2E の登録は、GitHub Actions の **E2E Staging** で `deploy-and-register-calendar` を手動実行します。E2E Worker の `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、指定サーバーの `/calendar` を新規登録または更新します。`wrangler.e2e.jsonc` の `vars` にないダッシュボード設定はデプロイ時に保持します。[Discord のサーバー限定コマンド登録](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command)
+
+Discord に端末から直接登録する場合は、実行環境に `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を設定してリポジトリルートで次のコマンドを実行します。
+
+```bash
+node tools/register_discord_calendar.mjs
+```
 
 ### 4.3 カレンダーの専用画面
 

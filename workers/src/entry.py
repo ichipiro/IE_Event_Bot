@@ -157,6 +157,17 @@ class Default(WorkerEntrypoint):
             status_payload = await self._migration_status(state, include_checks=include_checks)
             return _json_response(status_payload, status=200)
 
+        if path == "/admin/discord/calendar/register":
+            if not self._authorized(request):
+                return Response("unauthorized", status=401)
+            if method != "POST":
+                return _json_response({"ok": False, "error": "method_not_allowed"}, status=405)
+
+            from discord_calendar_registration import register_calendar_command
+
+            result, status = await register_calendar_command(self.env)
+            return _json_response(result, status=status)
+
         # Google Calendar webhook 通知の受信口
         if path == "/gcal/webhook":
             if str(request.method or "GET").upper() != "POST":

@@ -204,6 +204,7 @@ _ORCHESTRATED_WRITE_PATHS = frozenset(
 )
 _BLOCKED_APPLICATION_WRITE_PATHS = frozenset(
     {
+        "/admin/history-backfill",
         "/admin/google-token",
         "/admin/gcal/watch/ensure",
         "/admin/discord/calendar/register",

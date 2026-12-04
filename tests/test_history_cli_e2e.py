@@ -13,6 +13,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, Request, urlopen
 
+import pytest
+
 from tools.backfill_event_history import main
 
 
@@ -22,6 +24,7 @@ _SOURCE = "2" * 32
 _ACTIVE = "3" * 32
 _TRASHED = "4" * 32
 _CREATED = "5" * 32
+_TRASH_ONLY = "6" * 32
 _ENV = {
     "GOOGLE_API_BEARER_TOKEN": "fixture-google-token",
     "GOOGLE_CALENDAR_ID": "fixture-calendar",
@@ -66,7 +69,8 @@ class _Apis:
     def __init__(self):
         self.pages = {
             _ACTIVE: _notion_page(_ACTIVE, "既存の会", "2025-11-10T21:00:00+09:00"),
-            _TRASHED: _notion_page(_TRASHED, "復元する会", "2025-11-11T15:00:00+09:00", trashed=True),
+            _TRASHED: _notion_page(_TRASHED, "アーカイブされた会", "2025-11-11T15:00:00+09:00", trashed=True),
+            _TRASH_ONLY: _notion_page(_TRASH_ONLY, "Notion だけにある会", "2025-11-13T15:00:00+09:00", trashed=True),
         }
         self.writes = []
 
@@ -84,7 +88,9 @@ class _Apis:
                 "nextPageToken": "local-next",
             }
         assert token == ["local-next"]
-        return {"items": [_event("archived-google", "復元する会", 11, 8), _event("early-google", "追加する会", 12, 9)]}
+        return {"items": [
+            _event("archived-google", "アーカイブされた会", 11, 8), _event("early-google", "追加する会", 12, 9),
+        ]}
 
     def notion(self, method, path, payload, headers):
         assert headers["Authorization"] == "Bearer fixture-notion-token"
@@ -109,14 +115,10 @@ class _Apis:
         page_id = path.rsplit("/", 1)[1]
         page = self.pages[page_id]
         if method == "PATCH":
+            assert page_id == _CREATED
+            assert set(payload["properties"]) == {"ページID"}
             self.writes.append((method, path))
-            if page_id == _TRASHED:
-                assert headers["Notion-Version"] == "2026-12-01"
-                assert payload == {"in_trash": False}
-                page.update(payload)
-            else:
-                assert page_id == _CREATED
-                page["properties"].update(_plain_properties(payload["properties"]))
+            page["properties"].update(_plain_properties(payload["properties"]))
         else:
             assert method == "GET"
         return page
@@ -178,21 +180,23 @@ def _local_scenario():
             # 外部への HTTPS は常に fixture のループバック接続に差し替える。
             with patch.object(HTTPSHandler, "https_open", open_on_loopback), patch.dict(os.environ, _ENV, clear=True):
                 preview = _run_cli()
-                assert preview["counts"] == {"create": 1, "existing": 1, "restore": 1}
+                assert preview["counts"] == {"create": 1, "existing": 1, "archived": 1}
+                assert {row["google_event_id"] for row in preview["items"]} == {
+                    "active-google", "archived-google", "early-google",
+                }
                 assert apis.writes == []
-                assert _run_cli("--apply-digest", preview["apply_digest"]) == {"ok": True, "created": 1, "restored": 1}
-                assert apis.writes == [
-                    ("PATCH", f"/v1/pages/{_TRASHED}"), ("POST", "/v1/pages"), ("PATCH", f"/v1/pages/{_CREATED}"),
-                ]
-                assert not apis.pages[_TRASHED]["in_trash"]
+                assert _run_cli("--apply-digest", preview["apply_digest"]) == {"ok": True, "created": 1}
+                assert apis.writes == [("POST", "/v1/pages"), ("PATCH", f"/v1/pages/{_CREATED}")]
+                assert apis.pages[_TRASHED]["in_trash"]
+                assert apis.pages[_TRASH_ONLY]["in_trash"]
                 created = apis.pages[_CREATED]["properties"]
                 assert created["日時"]["date"]["start"] == "2025-11-12T09:00:00+09:00"
                 assert created["GoogleイベントID"]["rich_text"][0]["plain_text"] == "early-google"
 
                 after = _run_cli()
-                assert after["counts"] == {"existing": 3}
+                assert after["counts"] == {"existing": 2, "archived": 1}
                 apis.writes.clear()
-                assert _run_cli("--apply-digest", after["apply_digest"]) == {"ok": True, "created": 0, "restored": 0}
+                assert _run_cli("--apply-digest", after["apply_digest"]) == {"ok": True, "created": 0}
                 assert apis.writes == []
         finally:
             server.shutdown()
@@ -206,6 +210,17 @@ def test_history_cli_e2e():
         cwd=_ROOT, env={"PATH": os.defpath}, text=True, capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_history_cli_rejects_obsolete_restore_option(capsys):
+    argv = [
+        "backfill_event_history", "--start-date", "2025-11-01", "--end-date", "2025-12-01",
+        "--restore-page-id", _TRASHED,
+    ]
+    with patch.object(sys, "argv", argv), pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--restore-page-id" in capsys.readouterr().err
 
 
 if __name__ == "__main__":

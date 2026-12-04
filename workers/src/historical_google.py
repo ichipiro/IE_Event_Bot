@@ -4,7 +4,7 @@ import json
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import quote, urlencode
 
-from tools.backfill_runtime import fetch
+from workers import fetch
 
 
 _JST = timezone(timedelta(hours=9))
@@ -38,7 +38,7 @@ async def read_google_history(env, first: date, following: date) -> list[dict]:
         params = {"singleEvents": "true", "showDeleted": "false", "maxResults": "2500",
                   "timeMin": _day_boundary(first), "timeMax": _day_boundary(following)}
         while True:
-            response = await fetch(f"{url}?{urlencode(params)}", method="GET", headers=headers)
+            response = await fetch(f"{url}?{urlencode(params)}", method="GET", headers=headers, redirect="manual")
             if response.status != 200:
                 raise GoogleHistoryReadError("google_history_read_failed")
             payload = json.loads(await response.text())

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.10.0...v0.11.0) (2026-12-04)
+
+
+### Features
+
+* **history:** Googleカレンダーの終了済み予定を単発で取り込む ([8d3706e](https://github.com/ichipiro/IE_Event_Bot/commit/8d3706ea9abfb383238f2c8176e1c818a0c9728d))
+* **history:** Googleカレンダーの終了済み予定を単発で取り込む ([98ce5e5](https://github.com/ichipiro/IE_Event_Bot/commit/98ce5e56d585eccb11148fa9c099ed2f9f55fa44))
+
 ## [0.10.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.2...v0.10.0) (2026-12-04)
 
 

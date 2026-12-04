@@ -77,6 +77,22 @@ StateStore
 | `503` | Worker の登録用設定が未設定または不正 |
 | `504` | Discord API の呼び出しがタイムアウト |
 
+### 終了済みイベントの単発取り込み
+
+リポジトリルートで `tools.backfill_event_history` を手動実行します。`GOOGLE_API_BEARER_TOKEN`、`GOOGLE_CALENDAR_ID`、`NOTION_TOKEN`、`NOTION_EVENT_INTERNAL_ID` は実行プロセスの環境変数から渡します。通常の自動アーカイブが稼働している環境では、取り込み前に `CRON_ENABLE_AUTO_CLEAN=false` を反映します。
+
+2026年11月を対象にする場合のプレビューは次のとおりです。期間の開始日を含み、終了日を除きます。
+
+```bash
+.venv/bin/python -m tools.backfill_event_history --start-date 2026-11-01 --end-date 2026-12-01
+```
+
+イベント名の前後の空白を除き、日本時間で開始した日付と合わせて照合します。同名・同日のページがあれば登録済みとして扱い、アーカイブのみにあれば元のページを復元します。Google の繰り返し予定は各回を取得し、Notion に同名・同日のページがない場合に1件ずつ追加します。
+
+プレビューの `restore`（復元）、`create`（新規登録）、`existing`（登録済み）、`review`（復元候補）、`conflict`（要確認）を確認します。Notion にしかないページや同名・同日のアーカイブが複数ある場合は、復元するページを `--restore-page-id` で指定してプレビューを取り直します。ゴミ箱検索で見つからないページにも、同じ指定で直接アクセスできます。 [Notion の検索仕様](https://developers.notion.com/reference/search-optimizations-and-limitations)
+
+同じ引数に `--apply-digest` とプレビューの `apply_digest` を追加すると、再照合して一致した操作を適用します。途中で失敗した場合は、適用済みの件数を確認してから再度プレビューします。
+
 ## 同期フロー
 
 ### 全体同期

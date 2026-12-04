@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from workers import Response
 
-from tools import historical_notion as notion
+import historical_notion as notion
 
 
 _DATABASE = "1" * 32
@@ -60,7 +60,7 @@ def test_read_pages_combines_source_trash_and_known_ids(monkeypatch):
         path = urlsplit(url).path
         if path == f"/v1/databases/{_DATABASE}":
             return _response(_database())
-        assert "GoogleイベントID" in parse_qs(urlsplit(url).query)["filter_properties"]
+        assert set(parse_qs(urlsplit(url).query)["filter_properties"]) == {"title", "日時"}
         if path == f"/v1/data_sources/{_SOURCE}/query":
             assert method == "POST" and json.loads(body)["archive_status"] == "all"
             return _response(_listing(_page(_PAGE, is_archived=True)))
@@ -100,8 +100,11 @@ def test_in_scope_page_without_properties_is_an_error(monkeypatch):
         asyncio.run(_store().read_pages([]))
 
 
-def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page(monkeypatch):
-    pages = [_database(), _listing(_page(_PAGE, google_id="different", start="2026-11-04T17:00:00Z"))]
+@pytest.mark.parametrize("is_archived", [False, True])
+def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page(monkeypatch, is_archived):
+    pages = [_database(), _listing(_page(
+        _PAGE, google_id="different", start="2026-11-04T17:00:00Z", is_archived=is_archived,
+    ))]
     fetch = AsyncMock(side_effect=map(_response, pages))
     create = AsyncMock()
     monkeypatch.setattr(notion, "fetch", fetch)
@@ -114,26 +117,12 @@ def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page
         }))
 
     create.assert_not_awaited()
-    assert json.loads(fetch.await_args_list[1].kwargs["body"])["filter"] == {
+    assert [call.kwargs["method"] for call in fetch.await_args_list] == ["GET", "POST"]
+    query = json.loads(fetch.await_args_list[1].kwargs["body"])
+    assert query["archive_status"] == "all"
+    assert query["filter"] == {
         "property": "イベント名", "title": {"contains": "定例会"},
     }
-
-
-def test_restore_patches_only_the_hidden_status(monkeypatch):
-    hidden = _page(_TRASH, in_trash=True)
-    replies = [_database(), hidden, _listing(), _page(_TRASH)]
-    fetch = AsyncMock(side_effect=map(_response, replies))
-    monkeypatch.setattr(notion, "fetch", fetch)
-
-    async def before_write():
-        assert fetch.await_count == 3
-
-    asyncio.run(_store().restore(hidden, before_write=before_write))
-
-    args, kwargs = fetch.await_args_list[-1]
-    assert urlsplit(args[0]).path == f"/v1/pages/{_TRASH}"
-    assert kwargs["method"] == "PATCH"
-    assert json.loads(kwargs["body"]) == {"in_trash": False}
 
 
 def test_create_hook_runs_after_checking_same_title_events_on_other_days(monkeypatch):

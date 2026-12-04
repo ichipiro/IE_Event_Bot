@@ -11,7 +11,6 @@ from datetime import date, datetime, timedelta, timezone
 from hmac import compare_digest
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
 
 from tools.backfill_runtime import install_worker_fetch
 
@@ -30,25 +29,15 @@ def _date_arg(value: str) -> date:
     raise argparse.ArgumentTypeError("日付は YYYY-MM-DD 形式で指定してください")
 
 
-def _page_arg(value: str) -> str:
-    try:
-        page = UUID(value)
-        if value.lower() in (page.hex, str(page)):
-            return page.hex
-    except ValueError:
-        pass
-    raise argparse.ArgumentTypeError("復元ページ ID は UUID 形式で指定してください")
-
-
 def _print_json(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 async def _run(args: argparse.Namespace, env: SimpleNamespace) -> int:
-    from tools.historical_calendar import HistoryReadError, plan_history
+    from historical_calendar import HistoryReadError, plan_history
 
     try:
-        plan = await plan_history(env, args.start_date, args.end_date, args.restore_page_id)
+        plan = await plan_history(env, args.start_date, args.end_date)
     except HistoryReadError as exc:
         _print_json({"ok": False, "error": str(exc)})
         return 1
@@ -64,11 +53,9 @@ async def _run(args: argparse.Namespace, env: SimpleNamespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="終了済みの予定を Notion 内部イベント DB に一度取り込む")
+    parser = argparse.ArgumentParser(description="Google カレンダーの終了済み予定を Notion 内部イベント DB に一度追加する")
     parser.add_argument("--start-date", type=_date_arg, required=True, help="日本時間の開始日。この日を含む")
     parser.add_argument("--end-date", type=_date_arg, required=True, help="日本時間の終了日。この日を含まない")
-    parser.add_argument("--restore-page-id", type=_page_arg, action="append", default=[],
-                        help="復元すると確認した Notion ページ ID。複数回指定可")
     parser.add_argument("--apply-digest", help="プレビューが表示した照合結果のダイジェスト")
     args = parser.parse_args()
     today = datetime.now(timezone(timedelta(hours=9))).date()

@@ -56,6 +56,7 @@ StateStore
 - `POST /admin/google-token`
 - `POST /admin/gcal/watch/ensure`
 - `POST /admin/discord/calendar/register`（本番 Worker）
+- `POST /admin/history-backfill`（単発取り込み時のみ有効）
 - `GET /admin/migration-status`
 - `GET|POST /jobs/qa-check`
 - `GET|POST /jobs/reminder`
@@ -64,7 +65,7 @@ StateStore
 
 一部ルートはコード上で HTTP メソッドを厳密に限定していない。クライアントは上記の意図されたメソッドを使用する。
 
-`/sync/*`、`/admin/*`、`/jobs/*` は `INTERNAL_API_TOKEN` が未設定でも拒否する。`/gcal/webhook` は Bearer 認可ではなく、Google watch に設定した `GCAL_WEBHOOK_TOKEN` と受信した `X-Goog-Channel-Token` を照合する。
+同期、通常の管理 API、ジョブは `INTERNAL_API_TOKEN` を照合し、未設定の場合も拒否する。履歴取り込みの認可は下記を参照する。`/gcal/webhook` は Bearer 認可ではなく、Google watch に設定した `GCAL_WEBHOOK_TOKEN` と受信した `X-Goog-Channel-Token` を照合する。
 
 `POST /admin/discord/calendar/register` は `Authorization: Bearer <INTERNAL_API_TOKEN>` で認可する。リクエスト本文は不要。Worker に設定した `DISCORD_TOKEN`、`DISCORD_APPLICATION_ID`、`DISCORD_GUILD_ID` で、指定サーバーの `/calendar` だけを登録・更新する。E2E は `/admin/e2e/calendar/register` を使う。
 
@@ -87,11 +88,30 @@ StateStore
 .venv/bin/python -m tools.backfill_event_history --start-date 2026-11-01 --end-date 2026-12-01
 ```
 
-イベント名の前後の空白を除き、日本時間で開始した日付と合わせて照合します。同名・同日のページがあれば登録済みとして扱い、アーカイブのみにあれば元のページを復元します。Google の繰り返し予定は各回を取得し、Notion に同名・同日のページがない場合に1件ずつ追加します。
+Google カレンダーの終了済み予定を Notion の内部イベント DB に追加します。イベント名の前後の空白を除き、日本時間の開始日と合わせて照合します。アーカイブ済みやゴミ箱内のページも照合に使い、同名・同日のページが見つかった予定は登録を省略します。Google の繰り返し予定は開催回ごとに照合します。
 
-プレビューの `restore`（復元）、`create`（新規登録）、`existing`（登録済み）、`review`（復元候補）、`conflict`（要確認）を確認します。Notion にしかないページや同名・同日のアーカイブが複数ある場合は、復元するページを `--restore-page-id` で指定してプレビューを取り直します。ゴミ箱検索で見つからないページにも、同じ指定で直接アクセスできます。 [Notion の検索仕様](https://developers.notion.com/reference/search-optimizations-and-limitations)
+プレビューには `create`（新規登録）、`existing`（登録済み）、`archived`（アーカイブ済み）、`conflict`（要確認）が表示されます。ゴミ箱内の照合範囲は Notion 検索で取得できるページに依存します。 [Notion の検索仕様](https://developers.notion.com/reference/search-optimizations-and-limitations)
 
-同じ引数に `--apply-digest` とプレビューの `apply_digest` を追加すると、再照合して一致した操作を適用します。途中で失敗した場合は、適用済みの件数を確認してから再度プレビューします。
+同じ引数に `--apply-digest` とプレビューの `apply_digest` を追加すると、再照合して新規登録を実行します。応答の `created` に作成件数を返します。途中で失敗した場合は、作成件数を確認してから再度プレビューします。
+
+#### Worker の管理 API から実行する場合
+
+`POST /admin/history-backfill` は Worker に設定済みの Google Calendar と Notion の認証を使います。既定では無効です。有効にする場合は、取り込み専用のランダムな Bearer トークンを作り、SHA-256 の16進表記を `HISTORY_BACKFILL_AUTH_SHA256`、最大1時間先の有効期限を UTC の Unix epoch 秒で `HISTORY_BACKFILL_EXPIRES_AT` に設定します。リクエストの `Authorization` ヘッダーにトークンを渡します。
+
+Worker から実行する場合は、ゴミ箱検索に出ないページも既存の同期対応表に記録された ID から照合できます。
+
+本文は JSON で指定します。`start_date` は日本時間の開始日を含み、`end_date` は終了日を除きます。どちらも `YYYY-MM-DD` 形式です。
+
+```json
+{
+  "start_date": "2026-11-01",
+  "end_date": "2026-12-01"
+}
+```
+
+`apply_digest` を省略すると、予定データを書き込まずにプレビューを返します。プレビューの結果を確認し、同じ本文に返された `apply_digest` を加えると再照合して新規登録を実行します。適用には `CRON_ENABLE_AUTO_CLEAN=false` と既存の `SYNC_COORDINATOR` の同期ロックが必要です。1回の適用で最大5件を作成し、`created` に作成件数、`remaining` に残件数を返します。残件の処理や途中エラーからの再開には、新しいプレビューで現状を照合します。適用前に現行版でも自動アーカイブが停止していることを確認し、取り込み中の手動クリーンアップは避けてください。
+
+本番の通常通信を維持する運用では、現行版を100%、取り込み用の版を0%とするデプロイを作成します。通常の Worker URL へのリクエストに `Cloudflare-Workers-Version-Overrides` ヘッダーを付け、`ie-event-bot="<取り込み用の Version ID>"` を指定します。`HISTORY_BACKFILL_VERSION` を Version Metadata バインディングに設定した場合は、応答の `x-ie-backfill-version` ヘッダーで取り込み用の Version ID を照合します。実行後は現行版のみのデプロイに戻し、取り込み用の版を選択できなくします。アップロードと通信構成の変更は事前承認を受けてから実行します。 [Cloudflare のバージョン指定](https://developers.cloudflare.com/workers/versions-and-deployments/version-overrides/) · [本番デプロイの承認手順](fork-upstream-workflow.md#20-本番workerのデプロイ)
 
 ## 同期フロー
 

@@ -110,6 +110,9 @@ class Default(WorkerEntrypoint):
                     "kv_state_enabled": state.enabled(),
                 }
             )
+
+        if path == "/admin/history-backfill":
+            return await self._history_backfill(request, method, state)
         
         # 手動同期の入口
         if path in ("/sync/all", "/gcal/sync"):
@@ -446,6 +449,53 @@ class Default(WorkerEntrypoint):
         token = auth_header[7:].strip()
         return compare_digest(token.encode("utf-8"), required_token.encode("utf-8"))
 
+    async def _history_backfill(self, request, method: str, state: StateStore) -> Response:
+        from historical_calendar import HistoryWriteBlocked
+        from history_backfill_http import (
+            history_auth_expiry, history_response, read_history_request, run_history_backfill,
+        )
+
+        expires_at = history_auth_expiry(self.env, request)
+        if expires_at is None:
+            return Response("not found", status=404, headers={"cache-control": "no-store"})
+        if method != "POST":
+            return history_response(self.env, {"ok": False, "error": "method_not_allowed"}, 405)
+        params = await read_history_request(request)
+        if params is None:
+            return history_response(self.env, {"ok": False, "error": "invalid_history_request"}, 400)
+        if params.apply_digest is None:
+            payload, status = await run_history_backfill(self.env, state, params)
+            if expires_at <= time.time():
+                return Response("not found", status=404, headers={"cache-control": "no-store"})
+            return history_response(self.env, payload, status)
+
+        cleanup_setting = str(getattr(self.env, "CRON_ENABLE_AUTO_CLEAN", "") or "").strip().lower()
+        if cleanup_setting != "false":
+            return history_response(self.env, {"ok": False, "error": "history_auto_cleanup_enabled"}, 409)
+        if not self._durable_lock_enabled() or getattr(self.env, "SYNC_COORDINATOR", None) is None:
+            return history_response(self.env, {"ok": False, "error": "sync_lock_unavailable"}, 503)
+        lock = await self._acquire_sync_lock(source="history-backfill")
+        owner = lock.get("owner")
+        if lock.get("ok") is not True or not owner:
+            if lock.get("locked"):
+                return history_response(self.env, {"ok": False, "error": "sync_in_progress"}, 409)
+            return history_response(self.env, {"ok": False, "error": "sync_lock_unavailable"}, 503)
+
+        async def before_write():
+            # Notion の15秒の書き込み期限を、専用認証と排他の両方で確保する。
+            try:
+                await self._require_sync_owner(owner, min_remaining_seconds=20)
+            except SyncLockLost:
+                raise HistoryWriteBlocked("sync_lock_lost") from None
+            if expires_at - time.time() <= 20:
+                raise HistoryWriteBlocked("history_window_closed")
+
+        try:
+            payload, status = await run_history_backfill(self.env, state, params, before_write=before_write)
+            return history_response(self.env, payload, status)
+        finally:
+            await self._release_sync_lock(owner)
+
     async def _run_sync_dispatch(
         self,
         request,
@@ -725,7 +775,7 @@ class Default(WorkerEntrypoint):
                 "error_type": error_type,
             }
 
-    async def _require_sync_owner(self, owner: str | None):
+    async def _require_sync_owner(self, owner: str | None, *, min_remaining_seconds: float = 0):
         """段階間でDOの時刻・所有者を確認する。KV書込みとの原子性はない。"""
         if not owner:
             return
@@ -739,7 +789,7 @@ class Default(WorkerEntrypoint):
         except (KeyError, TypeError, ValueError):
             raise SyncLockLost() from None
         if (lock.get("owner") != owner or not math.isfinite(expires)
-                or not math.isfinite(now) or expires <= now):
+                or not math.isfinite(now) or expires - now <= min_remaining_seconds):
             raise SyncLockLost()
 
     async def _release_sync_lock(self, owner: str):

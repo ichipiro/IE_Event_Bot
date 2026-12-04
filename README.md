@@ -167,7 +167,7 @@ node tools/register_discord_calendar.mjs
 - `CRON_ENABLE_GCAL_WATCH_ENSURE=true`
 - `CRON_ENABLE_QA=true`
 - `CRON_ENABLE_REMINDER=true`
-- `CRON_ENABLE_AUTO_CLEAN=true`
+- `CRON_ENABLE_AUTO_CLEAN=false`
 - `DISCORD_TO_GOOGLE_SYNC_ENABLED=true`
 
 ## 6. シークレット 
@@ -231,11 +231,10 @@ Google 認証ソースの優先順:
 - `CRON_ENABLE_GCAL_WATCH_ENSURE`: watch を「期限確認して必要時のみ register/renew」するか
 - `CRON_ENABLE_QA`: Q&A 通知ジョブ実行可否
 - `CRON_ENABLE_REMINDER`: 前日リマインド実行可否
-- `CRON_ENABLE_AUTO_CLEAN`: Notion cleanup 実行可否
+- `CRON_ENABLE_AUTO_CLEAN`: Cron で内部イベント DB の終了済み予定をアーカイブするか
 - `GCAL_WATCH_RENEW_THRESHOLD_SECONDS`: watch 残り期限がこの秒数未満なら renew
 - `WATCH_CHANNEL_ID`: Google watch 登録時の channel ID（未指定時は自動生成）
 - `CLEANUP_INTERVAL_SECONDS`: cleanup ジョブの最小実行間隔
-  - 内部DBはイベント終了時点でアーカイブ
 - `REMINDER_WINDOW_MINUTES`: 「24時間後」から何分幅で通知対象にするか
 
 ### 7.5 Discord 同期制御

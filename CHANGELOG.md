@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.2...v0.10.0) (2026-12-04)
+
+
+### Features
+
+* **calendar:** 過去イベントの単発取り込みを追加 ([502fe36](https://github.com/ichipiro/IE_Event_Bot/commit/502fe361b6b67465f07e7e6d522da81c8afee8e0))
+* **calendar:** 過去イベントの単発取り込みを追加 ([ddc461d](https://github.com/ichipiro/IE_Event_Bot/commit/ddc461d8cab9ecf0bd7a2ce0d38f56cdfe59951f))
+
 ## [0.9.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.9.1...v0.9.2) (2026-12-01)
 
 

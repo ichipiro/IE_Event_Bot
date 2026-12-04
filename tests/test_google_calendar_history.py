@@ -13,7 +13,8 @@ from urllib.response import addinfourl
 import pytest
 from workers import Response
 
-from tools import backfill_runtime, historical_google as calendar
+import historical_google as calendar
+from tools import backfill_runtime
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def history_reader(monkeypatch):
     def read_history(*pages):
         requests = 0
 
-        async def fetch(url, *, method, headers):
+        async def fetch(url, *, method, headers, redirect):
             nonlocal requests
             index = requests
             requests += 1
@@ -31,6 +32,7 @@ def history_reader(monkeypatch):
             assert request.netloc == "www.googleapis.com"
             assert request.path == "/calendar/v3/calendars/test%2Fcalendar/events"
             assert method == "GET"
+            assert redirect == "manual"
             assert headers["Authorization"] == "Bearer test-token"
             query = parse_qs(request.query)
             assert query.pop("pageToken", None) == (["next+/="] if index else None)

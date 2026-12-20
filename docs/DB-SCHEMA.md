@@ -59,7 +59,7 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 | `google:access_token` | 文字列 | Google アクセストークン |
 | `google:expires_at` | Epoch 秒 | Google トークン期限 |
 | `gcal_watch_state` | JSON | Google watch の channel、resource、Calendar、期限、Webhook token の SHA-256 fingerprint |
-| `qa_cache` | JSON | Q&A 通知済み状態 |
+| `qa_cache` | 初回フラグ、Q&A DB ID の指紋、ページ ID ごとの最終編集日時 | 未回答の質問の初回・重複通知を抑止 |
 | `reminder_cache` | JSON | リマインド送信済み状態 |
 | `cleanup:last_epoch` | Epoch 秒 | クリーンアップ最終実行時刻 |
 | `result:<処理名>` | JSON | 同期・ジョブの最新結果 |
@@ -67,6 +67,8 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 Durable Object がない場合、`gcal_msg:<channel_id>:<message_number>` を KV の Webhook 重複抑止キーとして使用する。
 
 KV の JSON は安定した文字列表現で保存し、同じ内容の不要な再書き込みを避ける。KV は最終的整合性であり、厳密な一意制約や複数キーのトランザクションを提供する前提ではない。
+
+`qa_cache` の `_qa_db_sha256` は `NOTION_QA_ID` の前後の空白とハイフンを除き、小文字に統一した値の SHA-256。`_first_qa_run` が `false` で、かつ指紋が一致するときだけ前回の記録を使う。指紋のない旧形式や別 DB の記録は、一覧を最後まで取得してから通知なしで置き換える。空の一覧でも初期化は完了し、以後の新規質問は通知判定の対象になる。
 
 `sync:google_applied` は `{"scope":"…","events":{"<イベントID>":{"updated":"…","hash":"…"}}}` の形式で保存する。`scope` はカレンダー、内部・外部 DB、Discord サーバーと同期可否、繰り返し選出・日時追跡の有無の SHA-256。`hash` は取消状態を含む反映内容の SHA-256。スコープが異なる記録や不完全な版は使わない。
 

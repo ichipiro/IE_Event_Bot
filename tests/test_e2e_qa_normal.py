@@ -133,6 +133,19 @@ def test_existing_shared_state_is_never_overwritten(monkeypatch, key):
     assert not pages and run(StateStore(env).get_text(key)) == "foreign"
 
 
+@pytest.mark.parametrize("metadata", [{}, {"_qa_db_sha256": "0" * 64}])
+def test_cache_requires_owned_database_fingerprint(monkeypatch, metadata):
+    env, request, (pages, _, _) = setup(monkeypatch)
+    phase(env, request, "prepare")
+    store = StateStore(env)
+    owner = run(store.get_e2e_manifest(normal.SERVICE))
+    cache = {page_id: page["last_edited_time"] for page_id, page in pages.items()}
+    cache.update({"_first_qa_run": False, **metadata})
+    with pytest.raises(RuntimeError, match="qa_normal_cache_invalid"):
+        run(normal._OwnedKV(store, owner).put("qa_cache", json.dumps(cache)))
+    assert run(store.get_text("qa_cache")) is None
+
+
 def test_foreign_page_prevents_normal_job(monkeypatch):
     env, request, (pages, _, _) = setup(monkeypatch)
     phase(env, request, "prepare")

@@ -44,7 +44,7 @@
 		"GCAL_WATCH_RENEW_THRESHOLD_SECONDS": "86400",
 		"CRON_ENABLE_QA": "true",
 		"CRON_ENABLE_REMINDER": "true",
-		"CRON_ENABLE_AUTO_CLEAN": "true",
+		"CRON_ENABLE_AUTO_CLEAN": "false",
 		"CLEANUP_INTERVAL_SECONDS": "86400",
 		"DISCORD_TO_GOOGLE_SYNC_ENABLED": "true",
 		"GCAL_WEBHOOK_URL": "https://ie-event-bot.ichipiro-explorer.workers.dev/gcal/webhook",

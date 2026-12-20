@@ -699,6 +699,10 @@ async def run_auto_clean_job(env, state, return_detail: bool = False):
     - 内部DBの条件に従って対象ページをアーカイブ
     - 最終実行時刻を KV に保存
     """
+    # 履歴を保持する設定は、Cronだけでなく手動実行と一括実行でも守る。
+    enabled = getattr(env, "CRON_ENABLE_AUTO_CLEAN", None)
+    if enabled is not None and str(enabled).strip().lower() not in ("1", "true", "yes", "on"):
+        return {"ok": True, "skipped": True, "reason": "disabled"} if return_detail else True
     try:
         return await _run_auto_clean_pages(
             env,

@@ -42,7 +42,7 @@ def _page(index, event=None, *, archived=False, google_id="", discord_id=""):
 
 @pytest.fixture
 def sources(monkeypatch):
-    notion = SimpleNamespace(read_pages=AsyncMock(), create=AsyncMock())
+    notion = SimpleNamespace(read_pages=AsyncMock(), create=AsyncMock(), repair=AsyncMock())
     google = AsyncMock()
     monkeypatch.setattr(history, "read_google_history", google)
     monkeypatch.setattr(history, "HistoricalNotion", lambda env: notion)
@@ -69,7 +69,7 @@ def test_retry_reuses_created_row_after_lost_create_response_and_skips_archived(
     notion.create.side_effect = create
     plan = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING))
     assert plan.preview()["counts"] == {"archived": 1, "create": 1, "existing": 1}
-    notion.read_pages.assert_awaited_once_with(set())
+    notion.read_pages.assert_awaited_once_with(set(), include_ids=False)
     notion.create.assert_not_called()
     assert asyncio.run(plan.apply(before_write)) == {
         "ok": False, "created": 0, "error": "history_notion_write_failed",
@@ -95,6 +95,40 @@ def test_existing_row_matches_jst_date_even_with_different_time_and_ids(sources)
     assert preview["items"][0]["event_date"] == "2025-11-12"
 
 
+def test_mismatched_nonempty_page_id_requires_review_not_overwrite(sources):
+    google, notion, env = sources
+    google.return_value = [_event("event")]
+    page = _page(1, google_id="event")
+    page["properties"]["ページID"] = {"rich_text": [{"plain_text": f"{2:032x}"}]}
+    notion.read_pages.return_value = [page]
+    plan = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING, repair_page_ids=True))
+    assert plan.preview()["counts"] == {"conflict": 1}
+    assert plan.preview()["items"][0]["reason"] == "page_id_mismatch"
+    assert asyncio.run(plan.apply()) == {"ok": True, "created": 0}
+    notion.create.assert_not_awaited()
+    notion.repair.assert_not_awaited()
+
+
+def test_repair_digest_tracks_page_edits_and_requires_the_same_google_id(sources):
+    google, notion, env = sources
+    google.return_value = [_event("event")]
+    page = _page(1, google_id="event")
+    page["properties"]["ページID"] = {"rich_text": []}
+    page["last_edited_time"] = "2025-12-01T12:00:00Z"
+    notion.read_pages.return_value = [page]
+    plan = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING, repair_page_ids=True))
+    assert plan.preview()["counts"] == {"repair": 1}
+    assert plan.preview()["items"][0]["reason"] == "missing_page_id"
+    page["last_edited_time"] = "2025-12-01T12:05:00Z"
+    changed = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING, repair_page_ids=True))
+    assert plan.digest != changed.digest
+    google.return_value = [_event("other")]
+    other = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING, repair_page_ids=True))
+    assert other.preview()["counts"] == {"existing": 1}
+    assert asyncio.run(other.apply()) == {"ok": True, "created": 0}
+    notion.repair.assert_not_awaited()
+
+
 def test_ids_do_not_match_different_titles_or_start_dates(sources):
     google, notion, env = sources
     google.return_value = [_event("id_one", 19, discord_id="10"), _event("id_two", title="別の定例会", discord_id="20")]
@@ -118,7 +152,7 @@ def test_history_mapping_locates_archived_pages_without_matching_by_id(sources):
         "linked": archived["id"], "different": ignored["id"], "unrelated": "f" * 32,
     })).preview()
 
-    notion.read_pages.assert_awaited_once_with({archived["id"], ignored["id"]})
+    notion.read_pages.assert_awaited_once_with({archived["id"], ignored["id"]}, include_ids=False)
     assert preview["counts"] == {"archived": 1, "create": 1}
     skipped = next(row for row in preview["items"] if row["action"] == "archived")
     assert skipped["notion_page_ids"] == [archived["id"]]
@@ -148,6 +182,24 @@ def test_archived_without_a_current_google_event_is_absent_from_the_plan(sources
     assert asyncio.run(plan.apply()) == {"ok": True, "created": 0}
     notion.read_pages.assert_not_awaited()
     notion.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_id_only_cancellation_excludes_stale_event_and_never_restores_history(sources, live):
+    google, notion, env = sources
+    google.return_value = [_event("gone"), {"id": "gone", "status": "cancelled"}]
+    if live:
+        google.return_value.append(_event("other"))
+    page = _page(1, archived=True, google_id="gone")
+    notion.read_pages.return_value = [page]
+
+    plan = asyncio.run(history.plan_history(env, _FIRST, _FOLLOWING))
+    assert plan.preview()["counts"] == ({"archived": 1} if live else {})
+    assert [row["google_event_id"] for row in plan.preview()["items"]] == (["other"] if live else [])
+    assert asyncio.run(plan.apply()) == {"ok": True, "created": 0}
+    assert page["in_trash"]
+    notion.create.assert_not_awaited()
+    notion.repair.assert_not_awaited()
 
 
 def test_archived_same_title_and_date_blocks_create_with_different_time_and_id(sources):

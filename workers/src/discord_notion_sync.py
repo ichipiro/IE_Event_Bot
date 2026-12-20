@@ -12,7 +12,7 @@ from discord_retry_state import merge_retry_ops, snapshot_with_pending, split_sn
 from event_names import is_regular_meeting
 from event_notifications import event_notification_channel
 from google_auth import get_google_access_token
-from google_apply_sync import _parse_google_event_times
+from google_apply_sync import _parse_google_event_times, page_id_to_fill
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_recurring import RECURRING_STATE_KEY
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
@@ -711,7 +711,9 @@ async def _notion_create_event(
     page_id = data.get("id")
     if not page_id:
         return None
-    await _notion_update_event(env, page_id, page_uuid=page_id)
+    if not await _notion_update_event(env, page_id, page_uuid=page_id):
+        # 再試行時はメッセージIDで同じページを探し、空欄を補完する。
+        return None
     return page_id
 
 
@@ -1127,6 +1129,7 @@ async def _sync_discord_event_upsert(
             ok = await _notion_update_event(
                 env,
                 internal_page.get("id"),
+                page_uuid=page_id_to_fill(env, internal_page),
                 name=name,
                 content=description,
                 date_prop=date_prop if pending_notion_edit is None else None,
@@ -1161,6 +1164,7 @@ async def _sync_discord_event_upsert(
             ok = await _notion_update_event(
                 env,
                 external_page.get("id"),
+                page_uuid=page_id_to_fill(env, external_page),
                 name=name,
                 content=description,
                 date_prop=date_prop if pending_notion_edit is None else None,

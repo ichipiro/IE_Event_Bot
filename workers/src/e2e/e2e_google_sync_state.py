@@ -28,7 +28,10 @@ WATCH_KEYS = ("gcal_watch_state", "result:gcal_watch_ensure")
 
 
 def state_keys(owner):
-    return (ALL_KEYS if owner.get("all_sync") else KEYS) + (WATCH_KEYS if owner.get("webhook_sync") else ())
+    keys = ALL_KEYS if owner.get("all_sync") else KEYS
+    if owner.get("http_sync"):
+        keys += ("sync:google_applied",)
+    return keys + (WATCH_KEYS if owner.get("webhook_sync") else ())
 
 
 ALL_STEPS = ("prepared", "drained", "updated", "drained", "retry_pending", "retried", "retry_pending", "retried", "drained")
@@ -339,6 +342,21 @@ class GoogleKV:
                 code = {"map:gcal_discord": "discord_map", "map:gcal_notion": "notion_map", "sync:google_apply_queue": "google_queue", "discord:snapshot": "snapshot", "sync:discord_notion_queue": "discord_queue"}[key]
                 raise GoogleStateError("google_sync_state_invalid" + ("_" + code if self.owner.get("http_sync") else ""))
         ids = {slot["google_event_id"] for slot in self.owner["fixtures"]}
+        if key == "sync:google_applied":
+            data = json.loads(value)
+            if not (
+                isinstance(data, dict) and set(data) == {"scope", "events"}
+                and re.fullmatch(r"[0-9a-f]{64}", str(data["scope"]))
+                and isinstance(data["events"], dict)
+                and all(
+                    (event_id in ids or digest(event_id) in self.owner.get("baseline_deleted", {}))
+                    and isinstance(version, dict) and set(version) == {"updated", "hash"}
+                    and isinstance(version["updated"], str)
+                    and re.fullmatch(r"[0-9a-f]{64}", str(version["hash"]))
+                    for event_id, version in data["events"].items()
+                )
+            ):
+                raise GoogleStateError("google_sync_state_invalid_applied")
         if key in (KEYS[1], KEYS[2], KEYS[3]):
             data = json.loads(value)
             if key == KEYS[1]:

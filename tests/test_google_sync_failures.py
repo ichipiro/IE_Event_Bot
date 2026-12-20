@@ -107,6 +107,42 @@ def test_http_failure_keeps_queue_cursor_and_recovers(monkeypatch, capsys, opera
         assert page["properties"]["内容"]["rich_text"][0]["text"]["content"] == "changed"
 
 
+@pytest.mark.parametrize("target", ["internal", "external"])
+@pytest.mark.parametrize("failure", ["rejected", "timeout"])
+def test_page_id_failure_keeps_created_page_and_repairs_it_on_retry(monkeypatch, target, failure):
+    scenario = Scenario(monkeypatch)
+    if target == "external":
+        scenario.env.NOTION_EVENT_ID = EXTERNAL_DB
+    target_db = EXTERNAL_DB if target == "external" else scenario.env.NOTION_EVENT_INTERNAL_ID
+    scenario.google = {"first": event("first")}
+    original = apply.fetch
+
+    async def reject_page_id(url, options=None):
+        props = json.loads((options or {}).get("body") or "{}").get("properties", {})
+        if set(props) == {"ページID"} and scenario.pages[url.rsplit("/", 1)[1]]["parent"]["database_id"] == target_db:
+            if failure == "timeout":
+                raise TimeoutError("private failure details")
+            return Response("{}", status=429)
+        return await original(url, options)
+
+    monkeypatch.setattr(apply, "fetch", reject_page_id)
+    status, result = dispatch(scenario)
+    assert status == 500 and result["google_apply"]["pending_events"] == 1
+    assert CURSOR not in scenario.env.STATE_KV.data
+    assert "private failure details" not in json.dumps(result)
+    created = set(scenario.pages)
+    page_id = json.loads(scenario.env.STATE_KV.data["map:gcal_notion"])[target]["first"]
+    assert scenario.pages[page_id]["parent"]["database_id"] == target_db
+    scenario.hide_lists = True
+    scenario.google.clear()
+    monkeypatch.setattr(apply, "fetch", original)
+    assert dispatch(scenario)[0] == 200
+    assert set(scenario.pages) == created
+    assert scenario.pages[page_id]["properties"]["ページID"]["rich_text"][0]["text"]["content"] == page_id
+    assert json.loads(scenario.env.STATE_KV.data[QUEUE]) == []
+    assert len(scenario.discord) == 1
+
+
 def test_subrequest_limit_keeps_unattempted_events(monkeypatch):
     scenario = Scenario(monkeypatch)
     scenario.env.GOOGLE_APPLY_MAX_EVENTS_PER_RUN = "3"

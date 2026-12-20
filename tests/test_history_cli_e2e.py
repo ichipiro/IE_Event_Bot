@@ -79,7 +79,7 @@ class _Apis:
         assert headers["Authorization"] == "Bearer fixture-google-token"
         token = query.pop("pageToken", None)
         assert query == {
-            "maxResults": ["2500"], "singleEvents": ["true"], "showDeleted": ["false"],
+            "maxResults": ["2500"], "singleEvents": ["true"], "showDeleted": ["true"],
             "timeMin": ["2025-10-31T15:00:00Z"], "timeMax": ["2025-11-30T15:00:00Z"],
         }
         if token is None:
@@ -124,18 +124,19 @@ class _Apis:
         return page
 
 
-def _run_cli(*extra):
+def _run_cli(*extra, expected_status=0):
     stdout = StringIO()
     argv = ["backfill_event_history", "--start-date", "2025-11-01", "--end-date", "2025-12-01", *extra]
     with patch.object(sys, "argv", argv), redirect_stdout(stdout):
         status = main()
     payload = json.loads(stdout.getvalue())
-    assert status == 0, payload
+    assert status == expected_status, payload
     return payload
 
 
 def _local_scenario():
     apis = _Apis()
+    reject_writeback = False
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -152,6 +153,12 @@ def _local_scenario():
                 assert origin == "api.notion.com"
                 size = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(size)) if size else {}
+                if path.path == f"/v1/data_sources/{_SOURCE}/query" and "filter" not in payload:
+                    assert {"GoogleイベントID", "ページID"} <= set(parse_qs(path.query)["filter_properties"])
+                if (reject_writeback and self.command == "PATCH" and path.path == f"/v1/pages/{_CREATED}"
+                        and set(payload.get("properties", {})) == {"ページID"}):
+                    self.send_error(429)
+                    return
                 result = apis.notion(self.command, path.path, payload, self.headers)
             body = json.dumps(result).encode()
             self.send_response(200)
@@ -198,6 +205,26 @@ def _local_scenario():
                 apis.writes.clear()
                 assert _run_cli("--apply-digest", after["apply_digest"]) == {"ok": True, "created": 0}
                 assert apis.writes == []
+
+                # ページ作成だけが成功した場合、プレビューし直して同じページの空欄だけを直す。
+                del apis.pages[_CREATED]
+                reject_writeback = True
+                preview = _run_cli()
+                failed = _run_cli("--apply-digest", preview["apply_digest"], expected_status=1)
+                assert not failed["ok"] and failed["created"] == 0
+                assert apis.writes == [("POST", "/v1/pages")]
+                reject_writeback = False
+                retry = _run_cli()
+                assert retry["counts"] == {"existing": 1, "repair": 1, "archived": 1}
+                assert retry["apply_digest"] != preview["apply_digest"]
+                stale = _run_cli("--apply-digest", preview["apply_digest"], expected_status=1)
+                assert stale["error"] == "history_plan_changed"
+                assert len(apis.writes) == 1
+                assert _run_cli("--apply-digest", retry["apply_digest"])["repaired"] == 1
+                assert apis.writes[1:] == [("PATCH", f"/v1/pages/{_CREATED}")]
+                assert apis.pages[_CREATED]["properties"]["ページID"]["rich_text"][0]["plain_text"] == _CREATED
+                assert _run_cli()["counts"] == {"existing": 2, "archived": 1}
+                assert apis.pages[_TRASHED]["in_trash"] and apis.pages[_TRASH_ONLY]["in_trash"]
         finally:
             server.shutdown()
             thread.join()

@@ -37,7 +37,7 @@ async def _run(args: argparse.Namespace, env: SimpleNamespace) -> int:
     from historical_calendar import HistoryReadError, plan_history
 
     try:
-        plan = await plan_history(env, args.start_date, args.end_date)
+        plan = await plan_history(env, args.start_date, args.end_date, repair_page_ids=True)
     except HistoryReadError as exc:
         _print_json({"ok": False, "error": str(exc)})
         return 1
@@ -53,7 +53,7 @@ async def _run(args: argparse.Namespace, env: SimpleNamespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Google カレンダーの終了済み予定を Notion 内部イベント DB に一度追加する")
+    parser = argparse.ArgumentParser(description="終了済み予定を Notion 内部イベント DB に追加し、空欄のページ ID を補完する")
     parser.add_argument("--start-date", type=_date_arg, required=True, help="日本時間の開始日。この日を含む")
     parser.add_argument("--end-date", type=_date_arg, required=True, help="日本時間の終了日。この日を含まない")
     parser.add_argument("--apply-digest", help="プレビューが表示した照合結果のダイジェスト")

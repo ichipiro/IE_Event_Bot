@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.12.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.11.0...v0.12.0) (2026-12-20)
+
+
+### Features
+
+* **history:** 終了済みのGoogle予定をNotionへ取り込むCLIを追加する ([c65b44a](https://github.com/ichipiro/IE_Event_Bot/commit/c65b44a5952647e93fc07518faac3a81ac43b3ae))
+
+
+### Bug Fixes
+
+* **history:** 最新の履歴取り込みにページID補完と取消判定を統合する ([2da0500](https://github.com/ichipiro/IE_Event_Bot/commit/2da0500555dc39acb7ec6b6c46625889b67f1554))
+* **jobs:** cleanupの無効設定を手動・一括実行にも適用する ([4f066e0](https://github.com/ichipiro/IE_Event_Bot/commit/4f066e0b4dc14ffe5c90b11c570e9076af53f015))
+* **notion:** 同期で失敗したページIDの書き戻しを再試行する ([da603b0](https://github.com/ichipiro/IE_Event_Bot/commit/da603b067d0c7e5574962d3519b1057a64ef35fc))
+* **sync:** Google差分の取りこぼしと重複反映を防ぎ履歴を保護する ([74a0acb](https://github.com/ichipiro/IE_Event_Bot/commit/74a0acbca946b50b16a8ee5df0aed5b78cc6603f))
+* **sync:** Google差分の繰越中の変更消失と重複反映を防ぐ ([7094a2e](https://github.com/ichipiro/IE_Event_Bot/commit/7094a2e2ab7f30a0a5963b7aea323c09d4a225f7))
+
+
+### Documentation
+
+* 同期の再試行と履歴の取り込み・保持手順を記載する ([59b82a8](https://github.com/ichipiro/IE_Event_Bot/commit/59b82a8e8d9cae19792426a4347519671054d2e3))
+
 ## [0.11.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.10.0...v0.11.0) (2026-12-04)
 
 

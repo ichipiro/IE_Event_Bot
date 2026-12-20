@@ -129,6 +129,7 @@ def test_history_route_allows_only_post_after_authorization(mock_plan):
         '{"start_date":"2025-02-30","end_date":"2025-04-01"}',
         '{"start_date":"2025-12-01","end_date":"2025-10-01"}',
         '{"start_date":"2025-10-01","end_date":"2025-12-01","restore_page_ids":["0123456789abcdef0123456789abcdef"]}',
+        '{"start_date":"2025-10-01","end_date":"2025-12-01","repair_page_ids":true}',
         '{"start_date":"2025-10-01","end_date":"2025-12-01","apply_digest":"invalid"}',
     ],
 )
@@ -276,6 +277,30 @@ def test_history_apply_stops_if_auth_window_closes_during_planning(mock_plan, mo
     assert _json_response(response)["error"] == "history_window_closed"
     assert mock_plan.writes == []
     assert "lock" not in namespace.stub.durable_object.ctx.storage.data
+
+
+def test_history_http_never_repairs_existing_pages(monkeypatch):
+    event = {"id": "event", "summary": "定例会", "start": {"date": "2025-11-12"}, "end": {"date": "2025-11-13"}}
+    page = {
+        "id": "1" * 32, "last_edited_time": "2025-11-30T00:00:00Z",
+        "properties": {
+            "イベント名": {"title": [{"plain_text": event["summary"]}]}, "日時": {"date": {"start": "2025-11-12"}},
+            "GoogleイベントID": {"rich_text": [{"plain_text": event["id"]}]}, "ページID": {"rich_text": []},
+        },
+    }
+    notion = SimpleNamespace(read_pages=AsyncMock(return_value=[page]), create=AsyncMock(), repair=AsyncMock())
+    monkeypatch.setattr(historical_calendar, "read_google_history", AsyncMock(return_value=[event]))
+    monkeypatch.setattr(historical_calendar, "HistoricalNotion", lambda env: notion)
+    monkeypatch.setattr(history_backfill_http, "get_google_access_token", AsyncMock(return_value="google-test-token"))
+    worker = _worker(SYNC_COORDINATOR=make_sync_coordinator_namespace())
+
+    preview = _json_response(asyncio.run(worker.fetch(_request())))
+    assert preview["counts"] == {"existing": 1}
+    body = json.dumps({**_RANGE, "apply_digest": preview["apply_digest"]})
+    response = asyncio.run(worker.fetch(_request(body=body)))
+    assert _json_response(response) == {"ok": True, "created": 0, "remaining": 0}
+    notion.create.assert_not_awaited()
+    notion.repair.assert_not_awaited()
 
 
 @pytest.mark.parametrize("blocked_after", [None, 2])

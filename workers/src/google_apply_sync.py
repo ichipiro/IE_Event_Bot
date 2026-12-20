@@ -1,4 +1,6 @@
+import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -7,6 +9,7 @@ from workers import fetch as _runtime_fetch
 
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_auth import get_google_access_token
+from google_calendar_sync import DELTA_OVERLAP
 from event_names import REGULAR_MEETING_LABEL, is_regular_meeting
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
 from notion_schedule_store import (
@@ -17,6 +20,16 @@ from notion_schedule_store import (
 )
 
 _DISCORD_ACK_PENDING = "_ie_discord_ack_pending"
+_APPLIED_KEY = "sync:google_applied"
+
+
+class _PageIdWriteFailed(RuntimeError):
+    """作成に成功したページを、書き戻しの再試行でも直接参照できるようにする。"""
+
+    def __init__(self, database_id: str, page_id: str):
+        super().__init__("notion_page_id_write_failed")
+        self.database_id = database_id
+        self.page_id = page_id
 
 
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
@@ -192,6 +205,30 @@ def _notion_extract_rich_text(page: dict | None, prop_name: str):
         text = str(content).strip()
         return text or None
     return None
+
+
+def page_id_to_fill(env, page: dict) -> str | None:
+    """自ページIDの欄が明確に空なら補完値を返す。未取得の列や別の値は上書きしない。"""
+    properties = page.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    prop = properties.get(_prop(env, "NOTION_PROP_PAGE_ID", "ページID"))
+    if not isinstance(prop, dict) or prop.get("type", "rich_text") != "rich_text":
+        return None
+    parts = prop.get("rich_text")
+    if not isinstance(parts, list):
+        return None
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type", "text") != "text":
+            return None
+        if "text" in part:
+            text = part["text"]
+            if not isinstance(text, dict) or text.get("content") != "" or part.get("plain_text", "") != "":
+                return None
+        elif part.get("plain_text") != "":
+            return None
+    page_id = page.get("id")
+    return page_id if isinstance(page_id, str) and page_id.strip() else None
 
 
 def _page_in_database(page: dict, database_id: str) -> bool:
@@ -480,7 +517,12 @@ async def _notion_create_event(
     page_id = data.get("id")
     if not page_id:
         return None
-    await _notion_update_event(env, page_id, page_uuid=page_id)
+    try:
+        saved = await _notion_update_event(env, page_id, page_uuid=page_id)
+    except Exception as exc:
+        raise _PageIdWriteFailed(db_id, page_id) from exc
+    if not saved:
+        raise _PageIdWriteFailed(db_id, page_id)
     return page_id
 
 
@@ -703,10 +745,48 @@ ws    Discord ID(message_id / mapped_id) 探索順:
     return None
 
 
+def _fingerprint(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _event_version(event: dict) -> dict:
+    """同じupdatedでも、取消・表示内容・同期元が違えば別の変更として扱う。"""
+    fields = ("status", "summary", "description", "location", "start", "end", "htmlLink",
+              "creator", "recurringEventId", "extendedProperties")
+    return {"updated": str(event.get("updated") or ""), "hash": _fingerprint([event.get(k) for k in fields])}
+
+
+def _read_applied(saved, scope: str) -> dict[str, dict]:
+    """不完全な版の時刻だけで新しい変更を捨てない。"""
+    if not isinstance(saved, dict) or saved.get("scope") != scope or not isinstance(saved.get("events"), dict):
+        return {}
+    return {
+        event_id: version for event_id, version in saved["events"].items()
+        if isinstance(version, dict) and set(version) == {"updated", "hash"}
+        and isinstance(version["updated"], str) and isinstance(version["hash"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", version["hash"])
+    }
+
+
+def _trim_applied(applied: dict, cursor: datetime, listed_ids: set[str]) -> dict:
+    """次回の重複窓に残る版だけ保持する。日時のない削除は一覧にある間だけ残す。"""
+    cutoff = cursor - DELTA_OVERLAP
+    kept = {}
+    for event_id, version in applied.items():
+        updated = _parse_rfc3339(version["updated"])
+        if updated is not None and updated.tzinfo is not None:
+            if updated >= cutoff:
+                kept[event_id] = version
+        elif event_id in listed_ids:
+            kept[event_id] = version
+    return kept
+
+
 async def apply_google_events(
     env, state, events: list[dict], *, discord_syncer=None, notion_updater=None,
     recurring_selection: set[str] | None = None,
     confirmed_events: dict[str, dict] | None = None,
+    delta_cursor: str | None = None,
 ):
     """
     Google Calendar のイベント一覧を受け取り、Notion と Discord に反映する。
@@ -752,10 +832,14 @@ async def apply_google_events(
     confirmed_ids = set(unlisted)
     incoming_events = []
     for event in events or []:
-        confirmed = unlisted.pop(str((event or {}).get("id") or ""), None)
-        if (confirmed is not None and event.get("status") != "cancelled"
-                and _at_least_as_recent(confirmed, event)):
-            event = confirmed
+        event_id = str((event or {}).get("id") or "")
+        confirmed = unlisted.pop(event_id, None)
+        if confirmed is not None:
+            if event.get("status") != "cancelled" and _at_least_as_recent(confirmed, event):
+                event = confirmed
+            else:
+                # 新しい一覧の変更まで、確定日時による再投影として扱わない。
+                confirmed_ids.discard(event_id)
         incoming_events.append(event)
     incoming_events.extend(unlisted.values())
     if recurring_selection is not None:
@@ -766,39 +850,44 @@ async def apply_google_events(
             or (event or {}).get("status") == "cancelled"
             or str((event or {}).get("id") or "") in recurring_selection
         ]
-    # キュー内イベント
-    known_ids = {str((e or {}).get("id") or "") for e in queued_events} 
-    queue_positions = {str((e or {}).get("id") or ""): index for index, e in enumerate(queued_events)}
-    # 処理するイベント
-    merged_queue = list(queued_events)
+    cursor = _parse_rfc3339(delta_cursor) if state.enabled() else None
+    applied = {}
+    scope = ""
+    if cursor is not None:
+        scope = _fingerprint([
+            _env_text(env, "GOOGLE_CALENDAR_ID"), internal_db, external_db,
+            _env_text(env, "DISCORD_GUILD_ID"), _discord_sync_available(env),
+            recurring_selection is not None, track_notion_schedule,
+        ])
+        applied = _read_applied(await state.get_json(_APPLIED_KEY, {}), scope)
+
+    # 同じIDの新版は、繰越位置とDiscordへの反映済み情報を保ったまま差し替える。
+    pending = {str(e["id"]): e for e in queued_events if (e or {}).get("id")}
+    queued_ids = set(pending)
     for event in incoming_events:
         event_id = str((event or {}).get("id") or "")
         if not event_id:
             continue
-        if event_id in known_ids:
-            queued = merged_queue[queue_positions[event_id]]
-            if (event_id in confirmed_ids and event.get("status") != "cancelled"
-                    and (queued.get("status") == "cancelled" or not _at_least_as_recent(event, queued))):
+        queued = pending.get(event_id)
+        if queued:
+            if not _at_least_as_recent(event, queued):
                 continue
-            pending_hash = (queued or {}).get(_DISCORD_ACK_PENDING)
-            visibility_changed = is_regular_meeting(str(event.get("summary") or "")) != is_regular_meeting(
-                str((queued or {}).get("summary") or "")
-            )
-            # Googleで確認した日時、選出中の回の新版、公開区分変更、ack待ちの編集・取消を優先する。
-            recurring_refresh = recurring_selection is not None and bool(event.get("recurringEventId"))
-            if event_id in confirmed_ids or recurring_refresh or visibility_changed or (pending_hash and (
-                (event.get("status") == "cancelled") != (queued.get("status") == "cancelled")
-                or google_content_hash(event) != google_content_hash(queued)
-            )):
-                # 以前のGoogle markerへ戻っても、Discordの適用済み内容はまだ古い。
-                replacement = dict(event)
-                if pending_hash:
-                    replacement[_DISCORD_ACK_PENDING] = pending_hash
-                merged_queue[queue_positions[event_id]] = replacement
+            if (queued.get("status") == "cancelled" and event.get("status") != "cancelled"
+                    and event_id in confirmed_ids):
+                continue
+            if queued.get(_DISCORD_ACK_PENDING):
+                event = {**event, _DISCORD_ACK_PENDING: queued[_DISCORD_ACK_PENDING]}
+        pending[event_id] = event
+
+    # 取得の重複だけを除外する。キュー、日時確定、台帳による選出は再試行・再投影が必要。
+    merged_queue = []
+    for event_id, event in pending.items():
+        previous = applied.get(event_id)
+        if (previous is not None and event_id not in queued_ids and event_id not in confirmed_ids
+                and not (recurring_selection is not None and event.get("recurringEventId"))
+                and (not _at_least_as_recent(event, previous) or previous == _event_version(event))):
             continue
-        queue_positions[event_id] = len(merged_queue)
         merged_queue.append(event)
-        known_ids.add(event_id)
 
     # 今回処理する分と、次回に回す分を分ける
     target_events = merged_queue[:max_events]
@@ -965,6 +1054,7 @@ async def apply_google_events(
                     name=name,
                     content=content,
                     date_prop=internal_date,
+                    page_uuid=page_id_to_fill(env, page),
                     event_url=event_url,
                     google_event_id=google_event_id,
                     location=location,
@@ -1016,6 +1106,7 @@ async def apply_google_events(
                         content=content,
                         date_prop=date_prop,
                         message_id=None if external_message_id else google_event_id,
+                        page_uuid=page_id_to_fill(env, external_page),
                         google_event_id=google_event_id,
                     )
                     if not ext_ok:
@@ -1100,7 +1191,10 @@ async def apply_google_events(
         except Exception as exc:
             had_error = True
             event_failed = True
-            detail = str(exc)
+            if isinstance(exc, _PageIdWriteFailed):
+                mapping = internal_map if exc.database_id == internal_db else external_map
+                mapping[google_event_id] = exc.page_id
+            detail = str(exc.__cause__ if isinstance(exc, _PageIdWriteFailed) and exc.__cause__ else exc)
             if "too many subrequests" in detail.lower():
                 errors.append(f"subrequests_exceeded:{google_event_id}")
                 retry_events.append(event)
@@ -1121,6 +1215,16 @@ async def apply_google_events(
         await state.set_gcal_discord_map(gcal_discord_map)
         await state.set_gcal_notion_map(gcal_notion_map)
         await state.put_json_if_changed(queue_key, next_queue)
+        if cursor is not None:
+            # 途中で打ち切った未着手分と失敗分は適用済みにしない。
+            waiting = {str(event["id"]) for event in next_queue}
+            for event in target_events:
+                event_id = str(event["id"])
+                if event_id not in waiting and not (recurring_selection is not None and event.get("recurringEventId")):
+                    applied[event_id] = _event_version(event)
+            if not had_error:
+                applied = _trim_applied(applied, cursor, set(pending))
+            await state.put_json_if_changed(_APPLIED_KEY, {"scope": scope, "events": applied})
 
     return {
         "ok": not had_error,

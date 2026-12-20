@@ -9,8 +9,8 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfoNotFoundError
 
 from discord_calendar_data import CALENDAR_TIMEZONE, _event_time
-from google_apply_sync import _google_origin_discord_event_id, _prop
-from notion_calendar_data import _notion_id
+from google_apply_sync import _google_origin_discord_event_id, _prop, page_id_to_fill
+from notion_calendar_data import _notion_id, _text_property
 
 from historical_google import GoogleHistoryReadError, read_google_history
 from historical_notion import HistoricalNotion, HistoricalNotionError, _is_hidden
@@ -96,6 +96,7 @@ class _Decision:
     item: _Item
     pages: tuple[str, ...]
     reason: str = ""
+    repair_page: dict | None = None
 
     def preview(self) -> dict:
         title, event_date = self.item.match_key
@@ -107,20 +108,38 @@ class _Decision:
         }
 
     def write_details(self) -> dict:
+        if self.repair_page is not None:
+            fields = ("id", "last_edited_time", "in_trash", "is_archived", "archived")
+            return {key: self.repair_page.get(key) for key in fields}
         if self.action != "create":
             return {}
         fields = ("summary", "description", "start", "end", "creator", "htmlLink", "location")
         return {**{key: self.item.raw.get(key) for key in fields}, "discord_id": self.item.discord_id}
 
 
-def _group_decision(event: _Item, pages: list[dict]) -> _Decision:
+def _group_decision(env, events: list[_Item], pages: list[dict], *, repair_page_ids: bool) -> _Decision:
+    # 同日同名の候補が複数あれば、新規登録には開始が最も早い予定を使う。
+    event = min(events, key=lambda item: (item.span[0], item.google_id))
     if not pages:
         return _Decision("create", event, ())
     page_ids = tuple(sorted({_notion_id(page.get("id")) for page in pages}))
-    active_count = sum(not _is_hidden(page) for page in pages)
-    if active_count > 1:
+    active = [page for page in pages if not _is_hidden(page)]
+    if len(active) > 1:
         return _Decision("conflict", event, page_ids, "multiple_active_notion_pages")
-    return _Decision("existing" if active_count else "archived", event, page_ids)
+    if not active:
+        return _Decision("archived", event, page_ids)
+    if repair_page_ids:
+        page = active[0]
+        props = page["properties"]
+        google_id = _text_property(props, _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"), "rich_text")
+        match = next((item for item in events if item.google_id == google_id), None)
+        if match is not None:
+            stored_id = _text_property(props, _prop(env, "NOTION_PROP_PAGE_ID", "ページID"), "rich_text")
+            if stored_id and _notion_id(stored_id) != _notion_id(page.get("id")):
+                return _Decision("conflict", match, page_ids, "page_id_mismatch")
+            if page.get("last_edited_time") and page_id_to_fill(env, page):
+                return _Decision("repair", match, page_ids, "missing_page_id", page)
+    return _Decision("existing", event, page_ids)
 
 
 @dataclass
@@ -140,13 +159,19 @@ class HistoryPlan:
 
     async def apply(self, before_write: Callable[[], Awaitable[None]] | None = None,
                     *, max_writes: int | None = None) -> dict:
-        created = 0
-        writes = [row for row in self.decisions if row.action == "create"]
+        created = repaired = 0
+        writes = [row for row in self.decisions if row.action in ("create", "repair")]
         error = ""
         for row in writes[:max_writes]:
             try:
-                await self.notion.create(row.item.raw, discord_id=row.item.discord_id, before_write=before_write)
-                created += 1
+                if row.action == "create":
+                    await self.notion.create(row.item.raw, discord_id=row.item.discord_id, before_write=before_write)
+                    created += 1
+                elif row.repair_page is not None:
+                    await self.notion.repair(row.repair_page, before_write=before_write)
+                    repaired += 1
+                else:
+                    raise HistoricalNotionError("historical_notion_repair_target_invalid")
             except HistoryWriteBlocked as exc:
                 error = str(exc)
                 break
@@ -154,15 +179,18 @@ class HistoryPlan:
                 error = "history_notion_write_failed"
                 break
         result: dict = {"ok": not error, "created": created}
+        if repaired:
+            result["repaired"] = repaired
         if max_writes is not None:
-            result["remaining"] = len(writes) - created
+            result["remaining"] = len(writes) - created - repaired
         if error:
             result["error"] = error
         return result
 
 
-async def plan_history(env, first: date, following: date, *, mapped_pages: dict | None = None) -> HistoryPlan:
-    """Google の終了済み予定から、同名・同日の Notion ページがない予定を選ぶ。"""
+async def plan_history(env, first: date, following: date, *, mapped_pages: dict | None = None,
+                       repair_page_ids: bool = False) -> HistoryPlan:
+    """新規登録を計画する。CLI から明示した場合だけ既存ページの ID 補完を含める。"""
     period = _Period(
         datetime.combine(first, time.min, CALENDAR_TIMEZONE),
         datetime.combine(following, time.min, CALENDAR_TIMEZONE),
@@ -172,9 +200,11 @@ async def plan_history(env, first: date, following: date, *, mapped_pages: dict 
         google = await read_google_history(env, first, following)
     except GoogleHistoryReadError:
         raise HistoryReadError("history_google_read_failed") from None
+    # ページ送りの途中で取り消された予定は、先のページの旧版も除外する。
+    cancelled_ids = {_id(event.get("id")) for event in google if event.get("status") == "cancelled"}
     google_by_key: dict[tuple[str, date], list[_Item]] = defaultdict(list)
     for event in google:
-        if event.get("status") == "cancelled":
+        if _id(event.get("id")) in cancelled_ids:
             continue
         item = _google_item(event)
         if item is not None and period.includes(item.span):
@@ -190,7 +220,7 @@ async def plan_history(env, first: date, following: date, *, mapped_pages: dict 
             if (page_id := _notion_id(mapping.get(event.google_id)))
         }
         if google_by_key:
-            pages = await notion.read_pages(linked)
+            pages = await notion.read_pages(linked, include_ids=repair_page_ids)
     except HistoricalNotionError:
         raise HistoryReadError("history_notion_read_failed") from None
     title_prop = _prop(env, "NOTION_PROP_TITLE", "イベント名")
@@ -203,9 +233,7 @@ async def plan_history(env, first: date, following: date, *, mapped_pages: dict 
 
     decisions = []
     for key in sorted(google_by_key, key=lambda pair: (pair[1], pair[0])):
-        # 同日同名の候補が複数あれば、記録する内容には開始が最も早い予定を使う。
-        event = min(google_by_key[key], key=lambda item: (item.span[0], item.google_id))
-        decisions.append(_group_decision(event, notion_by_key[key]))
+        decisions.append(_group_decision(env, google_by_key[key], notion_by_key[key], repair_page_ids=repair_page_ids))
 
     body = {
         "start": first.isoformat(), "end": following.isoformat(),

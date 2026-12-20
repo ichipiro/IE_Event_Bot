@@ -12,6 +12,9 @@ from tests.test_e2e_qa_notification_probe import run
 
 
 def invoke(env, request, path):
+    # 準備用E2E環境では無効。再試行テストの通常HTTPだけは明示的に有効化する。
+    if path == "cleanup":
+        env.CRON_ENABLE_AUTO_CLEAN = "true"
     response = run(Application(env).fetch(Request(
         f"https://e2e.invalid/jobs/{path}", method="POST", headers={"Authorization": request.headers.get("Authorization")},
     )))

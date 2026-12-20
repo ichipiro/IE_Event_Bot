@@ -35,7 +35,7 @@ async def read_google_history(env, first: date, following: date) -> list[dict]:
     events: list[dict] = []
     seen_tokens: set[str] = set()
     try:
-        params = {"singleEvents": "true", "showDeleted": "false", "maxResults": "2500",
+        params = {"singleEvents": "true", "showDeleted": "true", "maxResults": "2500",
                   "timeMin": _day_boundary(first), "timeMax": _day_boundary(following)}
         while True:
             response = await fetch(f"{url}?{urlencode(params)}", method="GET", headers=headers, redirect="manual")

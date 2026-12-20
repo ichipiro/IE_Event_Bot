@@ -11,6 +11,9 @@ from google_recurring import (
 )
 
 
+DELTA_OVERLAP = timedelta(minutes=2)
+
+
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
     opts = options or {}
     try:
@@ -167,16 +170,12 @@ async def run_google_delta_fetch(
     previous_cursor = _parse_rfc3339(updated_min)
     if previous_cursor is not None and previous_cursor.tzinfo is None:
         previous_cursor = previous_cursor.replace(tzinfo=timezone.utc)
-    if updated_min:
-        dt = _parse_rfc3339(updated_min)
-        if dt is not None:
-            updated_min = _to_rfc3339_z(dt - timedelta(minutes=2))
-        else:
-            # KVの同期カーソルが壊れていたら完全同期を実行する.
-            updated_min = None
+    # 不正なカーソルでは完全同期に戻す。
+    updated_min = _to_rfc3339_z(previous_cursor - DELTA_OVERLAP) if previous_cursor else None
     # 同期カーソル無しの最初の同期は常に完全同期を実行する.
     request_updated_min = None if bootstrap else updated_min
     list_options = {"single_events": False, "validate_response": True} if recurring_enabled else {}
+    fetch_started = now_utc or datetime.now(timezone.utc)
     events, status, body = await _google_events_list(
         calendar_id,
         bearer_token,
@@ -218,13 +217,12 @@ async def run_google_delta_fetch(
     
     # 取得イベントの updated 時刻を解析
     updated_values = [_parse_rfc3339((e or {}).get("updated")) for e in events]
-    updated_values = [d for d in updated_values if d is not None]
-    # 取得イベント中の最大 updated を次カーソルにする。
-    next_cursor = (
-        _to_rfc3339_z(max(updated_values))
-        if updated_values
-        else _to_rfc3339_z(datetime.now(timezone.utc))
-    )
+    updated_values = [d if d.tzinfo else d.replace(tzinfo=timezone.utc) for d in updated_values if d is not None]
+    # 重複窓の古い変更だけが届いてもカーソルを戻さない。空の一覧では取得開始以降を次回に残す。
+    next_instant = max(updated_values, default=fetch_started)
+    if previous_cursor is not None and not full_fallback:
+        next_instant = max(previous_cursor, next_instant)
+    next_cursor = _to_rfc3339_z(next_instant)
     result_extra = {}
     if recurring_enabled:
         if bootstrap and updated_min and not full_fallback:
@@ -236,9 +234,6 @@ async def run_google_delta_fetch(
                 or ((edited := _parse_rfc3339(event.get("updated"))) is not None
                     and cutoff is not None and edited >= cutoff)
             )]
-            next_instant = _parse_rfc3339(next_cursor)
-            if previous_cursor is not None and next_instant is not None and previous_cursor > next_instant:
-                next_cursor = _to_rfc3339_z(previous_cursor)
         try:
             events, recurring_state, selected_ids = await select_recurring_events(
                 calendar_id, bearer_token, recurring_state, events,

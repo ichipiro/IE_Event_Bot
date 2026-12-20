@@ -34,6 +34,7 @@ def _page(page_id, *, in_trash=False, is_archived=False, database_id=_DATABASE,
             "イベント名": {"title": [{"plain_text": title}]},
             "日時": {"date": {"start": start}},
             "GoogleイベントID": {"rich_text": [{"plain_text": google_id}]},
+            "ページID": {"rich_text": [{"plain_text": page_id}]},
         },
         "last_edited_time": "2026-12-02T12:00:00Z",
         "in_trash": in_trash,
@@ -150,6 +151,55 @@ def test_create_hook_runs_after_checking_same_title_events_on_other_days(monkeyp
     }
 
 
+@pytest.mark.parametrize("stored_id", ["", _FOREIGN])
+def test_create_rejects_missing_or_wrong_page_id_on_readback(monkeypatch, stored_id):
+    page = _page(_PAGE)
+    page["properties"]["ページID"] = {"rich_text": [{"plain_text": stored_id}]}
+    monkeypatch.setattr(notion, "fetch", AsyncMock(side_effect=map(_response, [_database(), _listing(), page])))
+    monkeypatch.setattr(notion, "_notion_create_event", AsyncMock(return_value=_PAGE))
+
+    with pytest.raises(notion.HistoricalNotionError, match="historical_notion_create_unverified"):
+        asyncio.run(_store().create({"id": "fixture-event", "summary": "定例会", "start": {"date": "2026-11-05"}}))
+
+
+@pytest.mark.parametrize("change", ["other_id", "other_event", "edited", "hidden", "archived", "unknown", "malformed"])
+def test_repair_refuses_changed_or_uncertain_target(monkeypatch, change):
+    page, current = _page(_PAGE), _page(_PAGE)
+    page["properties"]["ページID"] = {"rich_text": []}
+    if change != "other_id":
+        current["properties"]["ページID"] = {"rich_text": []}
+    if change == "other_event":
+        current["properties"]["GoogleイベントID"] = {"rich_text": [{"plain_text": "other"}]}
+    elif change == "edited":
+        current["last_edited_time"] = "2026-12-02T13:00:00Z"
+    elif change == "hidden":
+        current["in_trash"] = True
+    elif change == "archived":
+        current["archived"] = True
+    elif change == "unknown":
+        del current["properties"]["ページID"]
+    elif change == "malformed":
+        current["properties"]["ページID"] = {"rich_text": [{"text": "invalid"}]}
+    monkeypatch.setattr(notion, "fetch", AsyncMock(side_effect=map(_response, [_database(), current])))
+    update = AsyncMock()
+    monkeypatch.setattr(notion, "_notion_update_event", update)
+    with pytest.raises(notion.HistoricalNotionError, match="historical_notion_repair_target_changed"):
+        asyncio.run(_store().repair(page))
+    update.assert_not_awaited()
+
+
+def test_repair_refuses_another_active_page_created_after_preview(monkeypatch):
+    page = _page(_PAGE)
+    page["properties"]["ページID"] = {"rich_text": []}
+    replies = [_database(), page, _listing(page, _page(_KNOWN))]
+    monkeypatch.setattr(notion, "fetch", AsyncMock(side_effect=map(_response, replies)))
+    update = AsyncMock(return_value=True)
+    monkeypatch.setattr(notion, "_notion_update_event", update)
+    with pytest.raises(notion.HistoricalNotionError, match="historical_notion_duplicate_conflict"):
+        asyncio.run(_store().repair(page))
+    update.assert_not_awaited()
+
+
 def test_create_keeps_google_id_and_all_day_end_in_internal_database(monkeypatch):
     replies = [_database(), _listing(), _page(_PAGE)]
     fetch = AsyncMock(side_effect=map(_response, replies))
@@ -163,6 +213,8 @@ def test_create_keeps_google_id_and_all_day_end_in_internal_database(monkeypatch
         discord_id="fixture-discord-id",
     ))
 
+    query = parse_qs(urlsplit(fetch.await_args_list[-1].args[0]).query)
+    assert set(query["filter_properties"]) == {"title", "日時", "GoogleイベントID", "ページID"}
     [call] = create.await_args_list
     assert call.args[1] == _DATABASE
     assert call.kwargs["google_event_id"] == "fixture-event"

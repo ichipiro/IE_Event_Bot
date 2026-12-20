@@ -158,6 +158,21 @@ def test_confirmed_date_does_not_override_newer_google_list_or_pending_projectio
     assert written_starts == [GOOGLE_EDIT["start"]["dateTime"]]
 
 
+def test_newer_listed_restore_overrides_queued_cancel_despite_stale_confirmation(projection):
+    env, state, _page, updates = projection
+    cancelled = {"id": EVENT["id"], "status": "cancelled", "updated": "2099-01-01T11:00:00Z"}
+    asyncio.run(state.put_json("sync:google_apply_queue", [cancelled]))
+    confirmed = {**EVENT, "updated": "2099-01-01T10:00:00Z"}
+    restored = {**EVENT, **GOOGLE_EDIT, "updated": "2099-01-01T12:00:00Z"}
+
+    result = asyncio.run(apply.apply_google_events(
+        env, state, [restored], confirmed_events={EVENT["id"]: confirmed},
+    ))
+
+    assert result["ok"] is True and not result["pending_events"]
+    assert updates[0]["date_prop"]["start"] == GOOGLE_EDIT["start"]["dateTime"]
+
+
 @pytest.mark.parametrize("from_queue", [False, True])
 def test_confirmed_date_does_not_override_cancellation(projection, monkeypatch, from_queue):
     env, state, page, updates = projection

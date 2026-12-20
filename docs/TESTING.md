@@ -406,7 +406,14 @@ MCPは `trigger_sync(scenario="sync_faults", sync_phase="prepare" / "advance" / 
 - Notion照会の固定例外ではcursorを保持し、次の実行で未処理分を先に進めてから失敗分を再試行する。
 - Googleの2ページ目が503なら、1ページ目も適用せず、cursor・対応表・queueを更新しない。
 
-3ケースは通常経路の接続確認である。実サービス用の所有・回収は以下のシナリオへ実装した。全Calendarの実取得、外部DB、全APIの部分失敗、古いqueueと新しい同一イベントの競合、実KV伝播は未検証で、[E2E-PLAN.md](e2e/E2E-PLAN.md) 項目4は継続中である。
+- 繰越中の予定に対する新版・名前のない取消を反映し、古い差分では上書きしない。同時更新6件を上限5件で繰り返し取得しても残件は1件から0件になり、Discord の作成は合計6回にとどまる。同時刻の編集・遅着した別 ID は処理する。
+- 適用済みの版の保存失敗ではカーソルを進めず、未着手分を保持する。部分失敗、同期先の変更、不完全な記録、重複範囲外の版の削除も確認する。
+
+`test_google_sync_failures.py` は内部・外部 DB のページ ID 書き戻しに429とタイムアウトを注入し、一覧に反映される前でも同じページを修復できることを確認する。`test_discord_sync_failures.py` は Discord 起点での429後、同じページを再検索できる場合に Google 予定と Notion ページを再作成しないことを確認する。
+
+`test_historical_calendar.py` と `test_historical_notion.py` は ID だけのキャンセル、修復対象の変更や重複を検証する。`test_history_cli_e2e.py` はループバック HTTP で作成後の429、再プレビュー、新しいダイジェストでの補完、アーカイブの維持を確認する。`test_history_backfill_http.py` は管理 API が既存ページを補完しないことを確認する。`test_entry.py` は cleanup 無効時の手動・一括ジョブを検証する。
+
+以上はローカル検証であり、全 Calendar の実取得、実サービスでの障害復旧、実 KV の伝播は保証しない。実サービス用の所有・回収は以下のシナリオを参照する。[E2E-PLAN.md](e2e/E2E-PLAN.md) 項目4は継続中である。
 
 通常Discord APIの作成・更新失敗でNoneが返ると、従来はGoogle適用が成功扱いになっていた。追加2ケースで失敗を再現し、Discord同期有効時にIDを得られなければ残件へ保存するよう修正した。cursorと最終成功時刻の維持、空の新規取得からの残件回復、既存Notion IDの再利用、Discord同期無効時の互換性をローカルで確認した。削除失敗、Notion ID書戻し失敗、応答喪失後の重複作成はこの修正の保証に含めない。
 
@@ -567,7 +574,7 @@ prepare 1回・advance 7回・verify 1回で、固定KV障害7ケースとTTLケ
 3. step 2: 所有Discord予定の本文を変更後、次の `/sync/all` でGoogle・Notionへ反映する。
 4. step 3: 再度 `/sync/all` を実行し、内容・既存対応ID・空queue・snapshot・成功結果を読み戻す。
 
-共有KVは通常名の7キー（cursor、2対応表、Google queue、結果、Discord snapshot、Discord queue）に保存する。`sync:last_epoch` は通常構成どおりglobal DOへ保存し、別HTTPで同値を確認する。KVアダプターはキーを改名せず、所有run・内容digestの確認と書込み前の回収記録だけを行う。読取り値をDOやメモリで代替しない。KVの `sync:last_epoch` を含む8キーすべてが開始時に空であることを要求する。
+共有KVは通常名の8キー（cursor、2対応表、Google queue、`sync:google_applied`、結果、Discord snapshot、Discord queue）に保存する。`sync:last_epoch` は通常構成どおりglobal DOへ保存し、別HTTPで同値を確認する。KVアダプターはキーを改名せず、所有run・内容digestの確認と書込み前の回収記録だけを行う。読取り値をDOやメモリで代替しない。KVの `sync:last_epoch` を含む9キーすべてが開始時に空であることを要求する。適用済みの版の所有・回収は `test_e2e_all_http.py` でローカル検証し、以下の過去の実行記録には含めない。
 
 `E2E_ALL_HTTP_ENABLED=true`、認証、run・稼働version一致、所有manifestの準備・verifyが揃う場合だけ通常入口を開く。adminのadvance経由では進めない。各dispatch前に全Calendar・Guild・内部DBの所有範囲を確認し、既存の削除履歴は事前fingerprintと一致する場合だけ許容する。削除履歴も通常同期へ渡し、Googleの処理上限は履歴上限100件と所有2件の計102件とする。実行中に外部から別データを書き込む環境の保証ではない。
 

@@ -548,6 +548,9 @@ class Default(WorkerEntrypoint):
                 selected_applier = google_applier or apply_google_events
                 recurring_state = google_result.get("recurring_state")
                 apply_options = {}
+                if google_applier is None:
+                    # 差分適用だけで重複窓を管理する。明示的な再適用は対象外。
+                    apply_options["delta_cursor"] = google_result.get("next_updated_min")
                 if recurring_state is not None:
                     apply_options["recurring_selection"] = set(google_result["recurring_selected_ids"])
                 if notion_schedule is not None and notion_schedule.confirmed_events:

@@ -54,6 +54,7 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 | `map:gcal_notion` | JSON 対応表 | Google と Notion 内部・外部ページの対応 |
 | `discord:snapshot` | JSON | Discord 差分検出用スナップショット |
 | `sync:google_apply_queue` | JSON 配列 | Google 反映の繰り越し |
+| `sync:google_applied` | 同期先の指紋とイベント ID ごとの適用済みの版 | Google 差分の重複反映を抑止 |
 | `sync:discord_notion_queue` | JSON 配列 | Discord 同期の繰り越し |
 | `google:access_token` | 文字列 | Google アクセストークン |
 | `google:expires_at` | Epoch 秒 | Google トークン期限 |
@@ -66,6 +67,10 @@ E2Eの通常KV検証では `e2e:discord_state:<run_id>:<scope_id>:discord:snapsh
 Durable Object がない場合、`gcal_msg:<channel_id>:<message_number>` を KV の Webhook 重複抑止キーとして使用する。
 
 KV の JSON は安定した文字列表現で保存し、同じ内容の不要な再書き込みを避ける。KV は最終的整合性であり、厳密な一意制約や複数キーのトランザクションを提供する前提ではない。
+
+`sync:google_applied` は `{"scope":"…","events":{"<イベントID>":{"updated":"…","hash":"…"}}}` の形式で保存する。`scope` はカレンダー、内部・外部 DB、Discord サーバーと同期可否、繰り返し選出・日時追跡の有無の SHA-256。`hash` は取消状態を含む反映内容の SHA-256。スコープが異なる記録や不完全な版は使わない。
+
+通常の Google 差分適用で、残件保存後に成功分だけを記録する。カーソルの2分前より古い版は適用成功時に除き、更新日時のない版は入力または繰越にある間だけ保持する。失敗時はカーソルを進めず、記録の削除も見送る。キューの再試行、Notion からの日時確定、繰り返し台帳による選出をこの記録で抑止しない。KV の反映遅延や部分的な保存失敗による再実行はあり得る。
 
 Google予定のprivate属性 `ie_discord_content_hash` は、最後にDiscordへ反映した内容の指紋を保持する。Google側への指紋更新が失敗した場合は、`sync:google_apply_queue` の当該予定に内部項目 `_ie_discord_ack_pending` としてDiscordへ適用済みの指紋を保持し、同じ内容は再適用せず指紋更新だけを再試行する。待機中に届いた別内容・取消・取消解除はqueue内の内容より優先する。後続の適用が失敗しても、最後に適用した指紋を保持して復元編集を判定し、完了時に内部項目を取り除く。
 

@@ -11,7 +11,7 @@ from e2e import e2e_google_sync_probe as google
 from discord_retry_state import split_snapshot
 from e2e.e2e_discord_batch_state import slot_run_id
 from e2e.e2e_google_sync_state import (
-    ALL_KEYS, ALL_STEPS, WATCH_KEYS, GoogleKV, GoogleStateError, KIND, final_step, source_id, valid_discord_map,
+    ALL_STEPS, GoogleKV, GoogleStateError, KIND, final_step, source_id, state_keys, valid_discord_map,
 )
 from google_apply_sync import _build_discord_description, _notion_update_event
 from google_calendar_sync import run_google_delta_fetch
@@ -73,7 +73,7 @@ async def _read(env, owner, token):
 
 async def _verify(env, store, owner, token):
     kv = GoogleKV(store, owner)
-    values = {key: await kv.get(key) for key in ALL_KEYS}
+    values = {key: await kv.get(key) for key in state_keys(owner)}
     await _read(env, owner, token)
     if owner["step"]:
         slots = owner["fixtures"]
@@ -348,7 +348,8 @@ async def run_phase(env, store, run_id, phase, invoke, owner):
                       or await google._verify_database(env, env.NOTION_EVENT_INTERNAL_ID, google._EVENT_SCHEMA,
                                                       stages, {}, "all_sync_database", "notion_event")), "target_mismatch")
         if http_sync:
-            _require(not any([await google._raw_shared(env, key) is not None for key in ALL_KEYS + (WATCH_KEYS if webhook_sync else ())]), "shared_not_empty")
+            keys = state_keys({"all_sync": True, "http_sync": True, "webhook_sync": webhook_sync})
+            _require(not any([await google._raw_shared(env, key) is not None for key in keys]), "shared_not_empty")
         origin_maps = {}
         baseline = await google._check_full_empty(env, token, stages, origin_maps=origin_maps if http_sync else None,
                                                   initial_cursor=initial_cursor)

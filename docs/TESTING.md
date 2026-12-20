@@ -411,7 +411,7 @@ MCPは `trigger_sync(scenario="sync_faults", sync_phase="prepare" / "advance" / 
 
 `test_google_sync_failures.py` は内部・外部 DB のページ ID 書き戻しに429とタイムアウトを注入し、一覧に反映される前でも同じページを修復できることを確認する。`test_discord_sync_failures.py` は Discord 起点での429後、同じページを再検索できる場合に Google 予定と Notion ページを再作成しないことを確認する。
 
-`test_historical_calendar.py` と `test_historical_notion.py` は ID だけのキャンセル、修復対象の変更や重複を検証する。`test_history_cli_e2e.py` はループバック HTTP で作成後の429、再プレビュー、新しいダイジェストでの補完を確認する。`test_entry.py` は cleanup 無効時の手動・一括ジョブを検証する。
+`test_historical_calendar.py` と `test_historical_notion.py` は ID だけのキャンセル、修復対象の変更や重複を検証する。`test_history_cli_e2e.py` はループバック HTTP で作成後の429、再プレビュー、新しいダイジェストでの補完、アーカイブの維持を確認する。`test_history_backfill_http.py` は管理 API が既存ページを補完しないことを確認する。`test_entry.py` は cleanup 無効時の手動・一括ジョブを検証する。
 
 以上はローカル検証であり、全 Calendar の実取得、実サービスでの障害復旧、実 KV の伝播は保証しない。実サービス用の所有・回収は以下のシナリオを参照する。[E2E-PLAN.md](e2e/E2E-PLAN.md) 項目4は継続中である。
 

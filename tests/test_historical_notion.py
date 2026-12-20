@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from workers import Response
 
-from tools import historical_notion as notion
+import historical_notion as notion
 
 
 _DATABASE = "1" * 32
@@ -61,7 +61,7 @@ def test_read_pages_combines_source_trash_and_known_ids(monkeypatch):
         path = urlsplit(url).path
         if path == f"/v1/databases/{_DATABASE}":
             return _response(_database())
-        assert {"GoogleイベントID", "ページID"} <= set(parse_qs(urlsplit(url).query)["filter_properties"])
+        assert set(parse_qs(urlsplit(url).query)["filter_properties"]) == {"title", "日時"}
         if path == f"/v1/data_sources/{_SOURCE}/query":
             assert method == "POST" and json.loads(body)["archive_status"] == "all"
             return _response(_listing(_page(_PAGE, is_archived=True)))
@@ -101,8 +101,11 @@ def test_in_scope_page_without_properties_is_an_error(monkeypatch):
         asyncio.run(_store().read_pages([]))
 
 
-def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page(monkeypatch):
-    pages = [_database(), _listing(_page(_PAGE, google_id="different", start="2026-11-04T17:00:00Z"))]
+@pytest.mark.parametrize("is_archived", [False, True])
+def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page(monkeypatch, is_archived):
+    pages = [_database(), _listing(_page(
+        _PAGE, google_id="different", start="2026-11-04T17:00:00Z", is_archived=is_archived,
+    ))]
     fetch = AsyncMock(side_effect=map(_response, pages))
     create = AsyncMock()
     monkeypatch.setattr(notion, "fetch", fetch)
@@ -115,37 +118,12 @@ def test_create_rechecks_title_and_jst_start_date_without_creating_a_second_page
         }))
 
     create.assert_not_awaited()
-    assert json.loads(fetch.await_args_list[1].kwargs["body"])["filter"] == {
+    assert [call.kwargs["method"] for call in fetch.await_args_list] == ["GET", "POST"]
+    query = json.loads(fetch.await_args_list[1].kwargs["body"])
+    assert query["archive_status"] == "all"
+    assert query["filter"] == {
         "property": "イベント名", "title": {"contains": "定例会"},
     }
-
-
-def test_restore_patches_only_the_hidden_status(monkeypatch):
-    hidden = _page(_TRASH, in_trash=True)
-    replies = [_database(), hidden, _listing(), _page(_TRASH)]
-    fetch = AsyncMock(side_effect=map(_response, replies))
-    monkeypatch.setattr(notion, "fetch", fetch)
-
-    async def before_write():
-        assert fetch.await_count == 3
-
-    asyncio.run(_store().restore(hidden, before_write=before_write))
-
-    args, kwargs = fetch.await_args_list[-1]
-    assert urlsplit(args[0]).path == f"/v1/pages/{_TRASH}"
-    assert kwargs["method"] == "PATCH"
-    assert json.loads(kwargs["body"]) == {"in_trash": False}
-
-
-def test_restore_refuses_replaced_google_id_even_when_edited_time_is_unchanged(monkeypatch):
-    hidden = _page(_TRASH, in_trash=True)
-    current = _page(_TRASH, in_trash=True, google_id="cancelled-event")
-    replies = [_database(), current, _listing(), _page(_TRASH)]
-    fetch = AsyncMock(side_effect=map(_response, replies))
-    monkeypatch.setattr(notion, "fetch", fetch)
-    with pytest.raises(notion.HistoricalNotionError, match="historical_notion_restore_target_changed"):
-        asyncio.run(_store().restore(hidden))
-    assert all(call.kwargs["method"] == "GET" for call in fetch.await_args_list)
 
 
 def test_create_hook_runs_after_checking_same_title_events_on_other_days(monkeypatch):
@@ -184,7 +162,7 @@ def test_create_rejects_missing_or_wrong_page_id_on_readback(monkeypatch, stored
         asyncio.run(_store().create({"id": "fixture-event", "summary": "定例会", "start": {"date": "2026-11-05"}}))
 
 
-@pytest.mark.parametrize("change", ["other_id", "other_event", "edited", "hidden", "unknown", "malformed"])
+@pytest.mark.parametrize("change", ["other_id", "other_event", "edited", "hidden", "archived", "unknown", "malformed"])
 def test_repair_refuses_changed_or_uncertain_target(monkeypatch, change):
     page, current = _page(_PAGE), _page(_PAGE)
     page["properties"]["ページID"] = {"rich_text": []}
@@ -196,6 +174,8 @@ def test_repair_refuses_changed_or_uncertain_target(monkeypatch, change):
         current["last_edited_time"] = "2026-12-02T13:00:00Z"
     elif change == "hidden":
         current["in_trash"] = True
+    elif change == "archived":
+        current["archived"] = True
     elif change == "unknown":
         del current["properties"]["ページID"]
     elif change == "malformed":
@@ -233,6 +213,8 @@ def test_create_keeps_google_id_and_all_day_end_in_internal_database(monkeypatch
         discord_id="fixture-discord-id",
     ))
 
+    query = parse_qs(urlsplit(fetch.await_args_list[-1].args[0]).query)
+    assert set(query["filter_properties"]) == {"title", "日時", "GoogleイベントID", "ページID"}
     [call] = create.await_args_list
     assert call.args[1] == _DATABASE
     assert call.kwargs["google_event_id"] == "fixture-event"

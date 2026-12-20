@@ -1,4 +1,4 @@
-"""Notion 内部イベント DB から履歴の照合に必要なページを取得し、復元・登録する。"""
+"""Notion 内部イベント DB の履歴を照合し、新規ページを登録する。"""
 
 import asyncio
 import json
@@ -18,7 +18,7 @@ from google_apply_sync import (
     page_id_to_fill,
 )
 from notion_calendar_data import _notion_id, _text_property
-from tools.history_match import event_match_key, notion_match_key
+from history_match import event_match_key, notion_match_key
 
 
 _WRITE_TIMEOUT_SECONDS = 15
@@ -29,7 +29,7 @@ class HistoricalNotionError(RuntimeError):
 
 
 def _is_hidden(page: dict) -> bool:
-    return page.get("in_trash") is True or page.get("is_archived") is True
+    return any(page.get(field) is True for field in ("in_trash", "is_archived", "archived"))
 
 
 def _check_properties(page: dict) -> None:
@@ -46,13 +46,15 @@ class HistoricalNotion:
         self.date_prop = _prop(env, "NOTION_PROP_DATE", "日時")
         self.google_prop = _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID")
         self.page_prop = _prop(env, "NOTION_PROP_PAGE_ID", "ページID")
-        fields = ("title", self.date_prop, self.google_prop, self.page_prop)
+        fields = ("title", self.date_prop)
         self.fields_query = "?" + urlencode({"filter_properties": fields}, doseq=True)
+        self.id_fields = "&" + urlencode({"filter_properties": (self.google_prop, self.page_prop)}, doseq=True)
 
-    async def read_pages(self, known_ids: Iterable[str]) -> list[dict]:
+    async def read_pages(self, known_ids: Iterable[str], *, include_ids: bool = False) -> list[dict]:
         await self._load_source()
         pages = {}
-        async for page in self._list_pages(self._query_path(), {"archive_status": "all"}):
+        path = self._query_path() + (self.id_fields if include_ids else "")
+        async for page in self._list_pages(path, {"archive_status": "all"}):
             if not self._owns_page(page):
                 raise HistoricalNotionError("historical_notion_query_parent_mismatch")
             _check_properties(page)
@@ -74,40 +76,6 @@ class HistoricalNotion:
                 _check_properties(page)
                 pages[page_id] = page
         return list(pages.values())
-
-    async def restore(self, page: dict, *, before_write: Callable[[], Awaitable[None]] | None = None) -> None:
-        await self._load_source()
-        page_id = _notion_id(page.get("id"))
-        if not self._owns_page(page) or not _is_hidden(page):
-            raise HistoricalNotionError("historical_notion_restore_target_invalid")
-        current = await self._get_page(page_id)
-        if current is None or not self._owns_page(current):
-            raise HistoricalNotionError("historical_notion_restore_target_missing")
-        if not _is_hidden(current):
-            return
-        if current.get("last_edited_time") != page.get("last_edited_time"):
-            raise HistoricalNotionError("historical_notion_restore_target_changed")
-        _check_properties(current)
-        key = notion_match_key(current["properties"], self.title_prop, self.date_prop)
-        if (key is None or key != notion_match_key(page["properties"], self.title_prop, self.date_prop)
-                or _text_property(current["properties"], self.google_prop, "rich_text")
-                != _text_property(page["properties"], self.google_prop, "rich_text")):
-            raise HistoricalNotionError("historical_notion_restore_target_changed")
-        await self._reject_duplicate(key, except_page=page_id)
-
-        changes = {key: False for key in ("in_trash", "is_archived") if current.get(key) is True}
-        if before_write is not None:
-            await before_write()
-        try:
-            restored = await asyncio.wait_for(
-                self._request("PATCH", self._page_path(page_id), changes), timeout=_WRITE_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            raise HistoricalNotionError("historical_notion_restore_unverified") from None
-        if (restored is None or not self._owns_page(restored) or _is_hidden(restored)
-                or any(restored.get(key) is not False for key in changes)
-                or _notion_id(restored.get("id")) != page_id):
-            raise HistoricalNotionError("historical_notion_restore_unverified")
 
     async def create(self, event: dict, *, discord_id: str = "",
                      before_write: Callable[[], Awaitable[None]] | None = None) -> None:
@@ -143,7 +111,7 @@ class HistoricalNotion:
         await self._verify_page(_notion_id(page_id), key, google_id, "create")
 
     async def _verify_page(self, page_id: str, key: tuple[str, date], google_id: str, operation: str) -> None:
-        page = await self._get_page(page_id)
+        page = await self._get_page(page_id, include_ids=True)
         if page is None or not self._owns_page(page) or _is_hidden(page):
             raise HistoricalNotionError(f"historical_notion_{operation}_unverified")
         _check_properties(page)
@@ -163,7 +131,7 @@ class HistoricalNotion:
             raise HistoricalNotionError("historical_notion_repair_target_invalid")
         key = notion_match_key(page["properties"], self.title_prop, self.date_prop)
         google_id = _text_property(page["properties"], self.google_prop, "rich_text")
-        current = await self._get_page(page_id)
+        current = await self._get_page(page_id, include_ids=True)
         if (not key or not google_id or current is None or not self._owns_page(current) or _is_hidden(current)
                 or current.get("last_edited_time") != page.get("last_edited_time")):
             raise HistoricalNotionError("historical_notion_repair_target_changed")
@@ -223,8 +191,9 @@ class HistoricalNotion:
     def _page_path(self, page_id: str) -> str:
         return f"/pages/{page_id}" + self.fields_query
 
-    async def _get_page(self, page_id: str) -> dict | None:
-        page = await self._request("GET", self._page_path(page_id), allow_missing=True)
+    async def _get_page(self, page_id: str, *, include_ids: bool = False) -> dict | None:
+        path = self._page_path(page_id) + (self.id_fields if include_ids else "")
+        page = await self._request("GET", path, allow_missing=True)
         if page is not None and _notion_id(page.get("id")) != page_id:
             raise HistoricalNotionError("historical_notion_page_id_mismatch")
         return page

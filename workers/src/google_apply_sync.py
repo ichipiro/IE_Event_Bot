@@ -19,6 +19,15 @@ from notion_schedule_store import (
 _DISCORD_ACK_PENDING = "_ie_discord_ack_pending"
 
 
+class _PageIdWriteFailed(RuntimeError):
+    """作成に成功したページを、書き戻しの再試行でも直接参照できるようにする。"""
+
+    def __init__(self, database_id: str, page_id: str):
+        super().__init__("notion_page_id_write_failed")
+        self.database_id = database_id
+        self.page_id = page_id
+
+
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
     opts = options or {}
     try:
@@ -192,6 +201,30 @@ def _notion_extract_rich_text(page: dict | None, prop_name: str):
         text = str(content).strip()
         return text or None
     return None
+
+
+def page_id_to_fill(env, page: dict) -> str | None:
+    """自ページIDの欄が明確に空なら補完値を返す。未取得の列や別の値は上書きしない。"""
+    properties = page.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    prop = properties.get(_prop(env, "NOTION_PROP_PAGE_ID", "ページID"))
+    if not isinstance(prop, dict) or prop.get("type", "rich_text") != "rich_text":
+        return None
+    parts = prop.get("rich_text")
+    if not isinstance(parts, list):
+        return None
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type", "text") != "text":
+            return None
+        if "text" in part:
+            text = part["text"]
+            if not isinstance(text, dict) or text.get("content") != "" or part.get("plain_text", "") != "":
+                return None
+        elif part.get("plain_text") != "":
+            return None
+    page_id = page.get("id")
+    return page_id if isinstance(page_id, str) and page_id.strip() else None
 
 
 def _page_in_database(page: dict, database_id: str) -> bool:
@@ -480,7 +513,12 @@ async def _notion_create_event(
     page_id = data.get("id")
     if not page_id:
         return None
-    await _notion_update_event(env, page_id, page_uuid=page_id)
+    try:
+        saved = await _notion_update_event(env, page_id, page_uuid=page_id)
+    except Exception as exc:
+        raise _PageIdWriteFailed(db_id, page_id) from exc
+    if not saved:
+        raise _PageIdWriteFailed(db_id, page_id)
     return page_id
 
 
@@ -965,6 +1003,7 @@ async def apply_google_events(
                     name=name,
                     content=content,
                     date_prop=internal_date,
+                    page_uuid=page_id_to_fill(env, page),
                     event_url=event_url,
                     google_event_id=google_event_id,
                     location=location,
@@ -1016,6 +1055,7 @@ async def apply_google_events(
                         content=content,
                         date_prop=date_prop,
                         message_id=None if external_message_id else google_event_id,
+                        page_uuid=page_id_to_fill(env, external_page),
                         google_event_id=google_event_id,
                     )
                     if not ext_ok:
@@ -1100,7 +1140,10 @@ async def apply_google_events(
         except Exception as exc:
             had_error = True
             event_failed = True
-            detail = str(exc)
+            if isinstance(exc, _PageIdWriteFailed):
+                mapping = internal_map if exc.database_id == internal_db else external_map
+                mapping[google_event_id] = exc.page_id
+            detail = str(exc.__cause__ if isinstance(exc, _PageIdWriteFailed) and exc.__cause__ else exc)
             if "too many subrequests" in detail.lower():
                 errors.append(f"subrequests_exceeded:{google_event_id}")
                 retry_events.append(event)

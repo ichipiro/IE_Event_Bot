@@ -77,6 +77,26 @@ StateStore
 | `503` | Worker の登録用設定が未設定または不正 |
 | `504` | Discord API の呼び出しがタイムアウト |
 
+### 終了済みイベントの単発取り込み
+
+リポジトリルートで `tools.backfill_event_history` を手動実行します。`GOOGLE_API_BEARER_TOKEN`、`GOOGLE_CALENDAR_ID`、`NOTION_TOKEN`、`NOTION_EVENT_INTERNAL_ID` は実行プロセスの環境変数から渡します。通常の自動アーカイブが稼働している環境では、取り込み前に `CRON_ENABLE_AUTO_CLEAN=false` を反映します。
+
+2026年11月を対象にする場合のプレビューは次のとおりです。期間の開始日を含み、終了日を除きます。
+
+```bash
+.venv/bin/python -m tools.backfill_event_history --start-date 2026-11-01 --end-date 2026-12-01
+```
+
+イベント名の前後の空白を除き、日本時間の開始日と合わせて照合します。Google の繰り返し予定は各回を取得します。同名・同日の予定は1件として扱い、新規登録には最も早く開始する予定を使います。
+
+- `create`（新規登録）、`restore`（復元）、`repair`（ページ ID の補完）が書き込み対象です。`existing`（登録済み）、`review`（復元候補）、`conflict`（要確認）は変更しません。
+- Notion にしかないページや同名・同日のアーカイブが複数ある場合は、復元するページを `--restore-page-id` で指定してプレビューを取り直します。[ゴミ箱検索](https://developers.notion.com/reference/search-optimizations-and-limitations)で見つからないページも直接確認できます。
+- Google の一覧には削除済み予定も含めます。対象の Google イベント ID がキャンセル済みなら、名前や日時がなくても `conflict`（`google_cancelled`）とし、明示指定でも復元しません。一覧に返らない削除履歴までは判定できません。
+
+同じ引数に `--apply-digest` とプレビューの `apply_digest` を追加すると、再照合して一致した操作を適用します。作成・補完後はページを再取得し、所属先、表示状態、照合キー、Google イベント ID、自ページ ID を確認します。
+
+途中で失敗した場合は再度プレビューします。作成済みの有効なページが同名・同日で1件だけあり、Google イベント ID が一致し、`ページID` が空欄なら `repair` になります。新しいダイジェストで適用すると空欄だけを補完し、成功件数を `repaired` で返します。別の ID が入っていれば `conflict`（`page_id_mismatch`）として上書きしません。
+
 ## 同期フロー
 
 ### 全体同期
@@ -84,10 +104,14 @@ StateStore
 1. `SYNC_INTERVAL_SECONDS` と最終同期時刻からクールダウンを判定する。
 2. 有効な場合は `SYNC_COORDINATOR` のロックを取得する。
 3. Google Calendar の差分を取得する。
-4. Google の変更を Notion と Discord へ反映する。
+4. Google の変更を Notion と Discord へ反映し、対応表・残件・適用済みの版を保存する。Google の取得と適用に成功したらカーソルを更新する。
 5. `SYNC_ALL_INCLUDE_DISCORD_NOTION` が有効なら、Discord の差分を Notion と Google へ反映する。
-6. 成功時にカーソルと最終同期時刻を更新する。
+6. 全体の成功時に最終同期時刻を更新する。
 7. 実行結果を `result:*` へ保存し、最後にロックを解放する。
+
+Google は取りこぼしを防ぐためカーソルの2分前から取得する。繰り越した予定と同じ ID の新しい変更・キャンセルはキュー内の元の位置で差し替える。通常の差分では [適用済みの版](DB-SCHEMA.md#workers-kv) を件数上限の適用前に除き、同時刻の別予定や内容の変更は処理する。
+
+Google・Discord 起点の同期で Notion ページ作成後の `ページID` 書き戻しに失敗した場合は、残件として再試行する。Google 起点では作成済み ID を対応表に残し、Discord 起点ではメッセージ ID で再検索する。既存ページの更新時は、`ページID` が空欄と確認できた場合だけ補完する。
 
 ### Discord単独同期
 
@@ -117,6 +141,8 @@ Google同期が有効なときの認証欠落と、Notion検索のHTTP失敗・�
 ### Cron
 
 `workers/wrangler.jsonc` の Cron は、各 `CRON_ENABLE_*` 変数に従って同期、watch 確認、Q&A、リマインド、クリーンアップを実行する。
+
+`CRON_ENABLE_AUTO_CLEAN=false` は `/jobs/cleanup` と `/jobs/run-all` にも適用する。cleanup は `skipped: true`、`reason: disabled` を返し、期限判定用の Notion 照会・アーカイブと `cleanup:last_epoch` の更新を行わない。一括実行の他ジョブや、同期によるキャンセルの反映は止めない。
 
 ## 状態管理
 

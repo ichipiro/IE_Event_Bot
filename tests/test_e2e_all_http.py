@@ -39,6 +39,7 @@ def test_normal_http_shared_state_roundtrip_and_cleanup(monkeypatch):
         assert status == 200, payload
         assert test.owner()["stages"][f"all_http_step_{step}"] == 200
         assert "discord:snapshot" in test.env.STATE_KV.data
+        assert "sync:google_applied" in test.owner()["shared_writes"]
         assert not any(k.startswith("e2e:google_sync:") for k in test.env.STATE_KV.data)
         assert "sync:last_epoch" not in test.env.STATE_KV.data
         assert asyncio.run(test.store.get_sync_last_epoch()) > 0
@@ -50,7 +51,7 @@ def test_normal_http_shared_state_roundtrip_and_cleanup(monkeypatch):
     assert not test.discord and all(p.get("archived") for p in test.pages.values())
 
 
-@pytest.mark.parametrize("key", ["discord:snapshot", "sync:discord_notion_queue", "sync:updated_min"])
+@pytest.mark.parametrize("key", ["discord:snapshot", "sync:discord_notion_queue", "sync:updated_min", "sync:google_applied"])
 def test_prepare_refuses_existing_shared_values(monkeypatch, key):
     test = AllScenario(monkeypatch)
     test.env.E2E_ALL_HTTP_ENABLED = "true"
@@ -71,13 +72,14 @@ def test_route_checks_auth_run_phase_and_flag(monkeypatch):
     assert (test.google, test.pages, test.env.STATE_KV.data) == before
 
 
-def test_foreign_shared_write_is_preserved_on_cleanup(monkeypatch):
+@pytest.mark.parametrize("key", ["discord:snapshot", "sync:google_applied"])
+def test_foreign_shared_write_is_preserved_on_cleanup(monkeypatch, key):
     test = prepared(monkeypatch)
     assert normal(test)[0] == 200
-    test.env.STATE_KV.data["discord:snapshot"] = "foreign"
+    test.env.STATE_KV.data[key] = "foreign"
     assert test.call("cleanup")[0] == 409
     assert test.owner()["dirty"]
-    assert test.env.STATE_KV.data["discord:snapshot"] == "foreign"
+    assert test.env.STATE_KV.data[key] == "foreign"
 
 
 def test_foreign_external_input_stops_before_normal_dispatch(monkeypatch):

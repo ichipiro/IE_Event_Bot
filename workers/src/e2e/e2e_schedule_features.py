@@ -27,7 +27,7 @@ _JST = timezone(timedelta(hours=9))
 _KV_KEYS = {
     RECURRING_STATE_KEY, "map:gcal_discord", "map:gcal_notion", "discord:snapshot", "sync:updated_min",
     "sync:last_epoch", "sync:google_apply_queue", "sync:discord_notion_queue", "result:sync_all", "reminder_cache",
-    "sync:notion_schedule_scan",
+    "sync:notion_schedule_scan", "sync:google_applied",
 }
 _PAGE_KEY_PREFIXES = ("sync:notion_schedule_baseline:", "sync:notion_schedule_notice:")
 _PAGE_KEY = re.compile(r"sync:notion_schedule_(?:baseline|notice):([0-9a-f]{32})")

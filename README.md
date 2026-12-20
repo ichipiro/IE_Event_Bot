@@ -81,9 +81,11 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 - `GET|POST /jobs/reminder`
   - 前日リマインド
 - `GET|POST /jobs/cleanup`
-  - Notion cleanup
+  - Notion 内部イベント DB の終了済み予定をアーカイブ
 - `GET|POST /jobs/run-all`
   - 同期 + 全ジョブをまとめて実行
+
+`CRON_ENABLE_AUTO_CLEAN=false` のときは、どちらのルートでも cleanup だけをスキップします。終了済み予定の取り込みとページ ID の修復は[単発取り込みの手順](docs/BACKEND.md#終了済みイベントの単発取り込み)を参照してください。
 
 ## 4. 同期
 
@@ -231,7 +233,7 @@ Google 認証ソースの優先順:
 - `CRON_ENABLE_GCAL_WATCH_ENSURE`: watch を「期限確認して必要時のみ register/renew」するか
 - `CRON_ENABLE_QA`: Q&A 通知ジョブ実行可否
 - `CRON_ENABLE_REMINDER`: 前日リマインド実行可否
-- `CRON_ENABLE_AUTO_CLEAN`: Cron で内部イベント DB の終了済み予定をアーカイブするか
+- `CRON_ENABLE_AUTO_CLEAN`: Cron と手動ジョブで終了済み予定をアーカイブするか（未設定時は有効）
 - `GCAL_WATCH_RENEW_THRESHOLD_SECONDS`: watch 残り期限がこの秒数未満なら renew
 - `WATCH_CHANNEL_ID`: Google watch 登録時の channel ID（未指定時は自動生成）
 - `CLEANUP_INTERVAL_SECONDS`: cleanup ジョブの最小実行間隔

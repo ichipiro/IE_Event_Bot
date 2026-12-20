@@ -39,7 +39,7 @@ def history_reader(monkeypatch):
             assert query == {
                 "maxResults": ["2500"],
                 "singleEvents": ["true"],
-                "showDeleted": ["false"],
+                "showDeleted": ["true"],
                 "timeMin": ["2026-10-31T15:00:00Z"],
                 "timeMax": ["2026-11-30T15:00:00Z"],
             }
@@ -57,11 +57,12 @@ def history_reader(monkeypatch):
 def test_history_lists_all_occurrences_in_the_date_range(history_reader):
     first = {"id": "series_1", "recurringEventId": "series"}
     second = {"id": "series_2", "recurringEventId": "series"}
+    deleted = {"id": "gone", "status": "cancelled"}
 
     assert history_reader(
         Response(json.dumps({"items": [first], "nextPageToken": "next+/="})),
-        Response(json.dumps({"items": [second]})),
-    ) == [first, second]
+        Response(json.dumps({"items": [second, deleted]})),
+    ) == [first, second, deleted]
 
 
 @pytest.mark.parametrize("last_page", [

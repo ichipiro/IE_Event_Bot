@@ -94,6 +94,8 @@ class _JobEnv:
         self._env = env
         self.STATE_KV = kv
         self.KV_RESULT_MIN_WRITE_SECONDS = "0"
+        # 所有確認済みの専用DBに対するこのリクエストだけ、通常のcleanupを有効にする。
+        self.CRON_ENABLE_AUTO_CLEAN = "true"
 
     def __getattr__(self, key):
         return getattr(self._env, key)

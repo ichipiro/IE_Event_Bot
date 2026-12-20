@@ -102,6 +102,25 @@ class DiscordAPI:
             self.events[0]["description"] = "変更後"
 
 
+def test_failed_page_id_write_retries_without_creating_another_page_or_google_event(monkeypatch):
+    api = DiscordAPI(monkeypatch)
+
+    async def fail_page_id(url, options):
+        props = json.loads(options.get("body") or "{}").get("properties", {})
+        if set(props) == {"ページID"}:
+            return Response("{}", status=429)
+        return await api.fetch(url, options)
+
+    monkeypatch.setattr(sync, "fetch", fail_page_id)
+    assert api.poll()["ok"] is False
+    assert api.queue() == [{"op": "upsert", "id": "discord-one"}]
+    assert len(api.pages) == len(api.google) == 1
+    monkeypatch.setattr(sync, "fetch", api.fetch)
+    assert api.poll()["ok"] is True
+    assert api.queue() == [] and len(api.pages) == len(api.google) == 1
+    assert api.pages["page-1"]["properties"]["ページID"]["rich_text"][0]["text"]["content"] == "page-1"
+
+
 @pytest.mark.parametrize("operation", ["create", "update", "delete"])
 def test_missing_google_token_keeps_operation_until_auth_recovers(monkeypatch, operation):
     api = DiscordAPI(monkeypatch)

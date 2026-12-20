@@ -5,6 +5,8 @@ import json
 from copy import deepcopy
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 import google_apply_sync as apply
 import google_calendar_sync as calendar
 from entry import Default
@@ -156,6 +158,129 @@ def test_paginated_fetch_queue_drain_update_and_delete(monkeypatch):
     assert "first" not in json.loads(pipeline.kv.data["map:gcal_notion"])["internal"]
     assert [method for method, _ in pipeline.discord_calls] == ["POST", "POST", "PATCH", "DELETE"]
     assert pipeline.kv.data[CURSOR] == cancelled["updated"]
+
+
+@pytest.mark.parametrize("change", ["rename", "cancel", "id_only_cancel"])
+def test_new_delta_supersedes_pending_event_before_cursor_advances(monkeypatch, change):
+    pipeline = Pipeline(monkeypatch)
+    pipeline.worker.env.GOOGLE_RECURRING_NEXT_ONLY = "true"
+    pipeline.worker.env.GOOGLE_APPLY_MAX_EVENTS_PER_RUN = "5"
+    original = event("pending", updated="2099-01-01T11:55:00Z")
+    assert pipeline.run((200, {"items": [original]}))[0] == 200
+    batch = [event(str(index)) for index in range(5)] + [event("pending", summary="旧予定")]
+    assert pipeline.run((200, {"items": batch}))[0] == 200
+    assert json.loads(pipeline.kv.data[QUEUE]) == [batch[-1]]
+
+    changed = event("pending", summary="変更後", updated="2099-01-01T12:03:00Z")
+    if change != "rename":
+        changed = {"id": "pending", "status": "cancelled"}
+        if change == "cancel":
+            changed["updated"] = "2099-01-01T12:03:00Z"
+    later = event("later", updated="2099-01-01T12:08:00Z")
+    assert pipeline.run((200, {"items": [changed, later]}))[0] == 200
+    assert pipeline.kv.data[CURSOR] == later["updated"]
+    assert pipeline.run((200, {"items": [later]}))[0] == 200
+    assert pipeline.requests[-1]["updatedMin"] == ["2099-01-01T12:06:00Z"]
+    if change == "rename":
+        assert pipeline.pages["page-pending"]["name"] == pipeline.discord["discord-pending"]["name"] == "変更後"
+    else:
+        assert pipeline.pages["page-pending"]["archived"] is True
+        assert "discord-pending" not in pipeline.discord
+
+
+@pytest.mark.parametrize("next_only", ["true", "false"])
+def test_overlap_drains_once_and_still_accepts_late_changes(monkeypatch, next_only):
+    pipeline = Pipeline(monkeypatch)
+    pipeline.worker.env.GOOGLE_RECURRING_NEXT_ONLY = next_only
+    pipeline.worker.env.GOOGLE_APPLY_MAX_EVENTS_PER_RUN = "5"
+    batch = [event(str(index)) for index in range(6)]
+    remaining = []
+    for _ in range(6):
+        status, result = pipeline.run((200, {"items": batch}))
+        assert status == 200
+        remaining.append(result["google_apply"]["pending_events"])
+    assert remaining == [1, 0, 0, 0, 0, 0]
+    assert [method for method, _ in pipeline.discord_calls] == ["POST"] * 6
+    assert len(pipeline.pages) == len(pipeline.discord) == 6
+
+    late = event("late", updated="2099-01-01T11:59:00Z")
+    changed = {**batch[0], "summary": "同時刻の編集"}
+    status, result = pipeline.run((200, {"items": [changed, *batch[1:], late]}))
+    assert status == 200 and result["google_apply"]["processed"] == 2
+    assert pipeline.discord["discord-0"]["name"] == "同時刻の編集"
+    assert "discord-late" in pipeline.discord
+    assert pipeline.run((200, {"items": [late]}))[0] == 200
+    assert pipeline.kv.data[CURSOR] == batch[0]["updated"]
+    assert len(pipeline.discord_calls) == 8
+
+
+def test_older_delta_does_not_replace_newer_queued_event(monkeypatch):
+    pipeline = Pipeline(monkeypatch)
+    pending = event("pending", summary="新版", updated="2099-01-01T12:03:00Z")
+    pipeline.kv.data[QUEUE] = json.dumps([pending])
+    assert pipeline.run((200, {"items": [event("pending", status="cancelled")]}))[0] == 200
+    assert pipeline.pages["page-pending"]["name"] == "新版"
+
+
+def test_overlap_records_only_successes_and_expires_after_cursor_moves(monkeypatch):
+    pipeline = Pipeline(monkeypatch)
+    pipeline.worker.env.GOOGLE_APPLY_MAX_EVENTS_PER_RUN = "2"
+    pipeline.fail_query = True
+    batch = [event("failed"), event("success"), event("pending")]
+    assert pipeline.run((200, {"items": batch}))[0] == 500
+    assert CURSOR not in pipeline.kv.data
+    assert set(json.loads(pipeline.kv.data["sync:google_applied"])["events"]) == {"success"}
+    status, result = pipeline.run((200, {"items": batch}))
+    assert status == 200 and result["google_apply"]["pending_events"] == 0
+    assert [method for method, _ in pipeline.discord_calls] == ["POST"] * 3
+    assert pipeline.run((200, {"items": [event("later", updated="2099-01-01T12:06:00Z")]}))[0] == 200
+    assert set(json.loads(pipeline.kv.data["sync:google_applied"])["events"]) == {"later"}
+
+
+def test_applied_cache_write_failure_does_not_commit_cursor_or_lose_pending(monkeypatch):
+    pipeline = Pipeline(monkeypatch)
+    batch = [event("success"), event("pending")]
+    original = pipeline.kv.put
+
+    async def fail_cache(key, value, **options):
+        if key == "sync:google_applied":
+            raise RuntimeError("injected_cache_write_failure")
+        await original(key, value, **options)
+
+    monkeypatch.setattr(pipeline.kv, "put", fail_cache)
+    with pytest.raises(RuntimeError, match="injected_cache_write_failure"):
+        pipeline.run((200, {"items": batch}))
+    assert CURSOR not in pipeline.kv.data
+    assert json.loads(pipeline.kv.data[QUEUE]) == batch[1:]
+    monkeypatch.setattr(pipeline.kv, "put", original)
+    assert pipeline.run((200, {"items": batch}))[0] == 200
+    assert pipeline.run((200, {"items": batch}))[1]["google_apply"]["pending_events"] == 0
+    assert len(pipeline.pages) == len(pipeline.discord) == 2
+
+
+def test_overlap_rejects_older_version_but_accepts_newer_or_another_scope(monkeypatch):
+    pipeline = Pipeline(monkeypatch)
+    source = event("first")
+    assert pipeline.run((200, {"items": [source]}))[0] == 200
+    older = event("first", summary="過去の名前", updated="2099-01-01T11:59:00Z")
+    assert pipeline.run((200, {"items": [older]}))[1]["google_apply"]["processed"] == 0
+    assert pipeline.discord["discord-first"]["name"] == "first"
+    newer = event("first", updated="2099-01-01T12:01:00Z")
+    assert pipeline.run((200, {"items": [newer]}))[1]["google_apply"]["processed"] == 1
+    pipeline.worker.env.GOOGLE_CALENDAR_ID = "another-calendar"
+    assert pipeline.run((200, {"items": [newer]}))[1]["google_apply"]["processed"] == 1
+
+
+def test_invalid_applied_record_cannot_hide_a_change(monkeypatch):
+    pipeline = Pipeline(monkeypatch)
+    assert pipeline.run((200, {"items": [event("first")]}))[0] == 200
+    saved = json.loads(pipeline.kv.data["sync:google_applied"])
+    saved["events"]["first"] = {"updated": "2099-01-02T00:00:00Z"}
+    pipeline.kv.data["sync:google_applied"] = json.dumps(saved)
+    changed = event("first", summary="変更後", updated="2099-01-01T12:01:00Z")
+    assert pipeline.run((200, {"items": [changed]}))[0] == 200
+    assert pipeline.pages["page-first"]["name"] == "変更後"
+    assert pipeline.run((200, {"items": [changed]}))[1]["google_apply"]["processed"] == 0
 
 
 def test_apply_exception_keeps_cursor_and_allows_remainder_to_progress(monkeypatch):

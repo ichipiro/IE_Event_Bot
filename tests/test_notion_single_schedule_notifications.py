@@ -214,6 +214,7 @@ def test_discord_metadata_only_update_preserves_pending_notion_date(monkeypatch,
     assert payload["summary"] == "Edited name"
     assert [item[0] for item in notion_writes] == [PAGE_ID, "external-page"]
     assert [item[1]["name"] for item in notion_writes] == ["Edited name", "Edited name"]
+    assert all(values.get("page_uuid") is None for _, values in notion_writes)
     if case == "metadata_only":
         assert "start" not in payload and "end" not in payload
         assert payload["extendedProperties"]["private"][DISCORD_CONTENT_HASH] == google_content_hash(

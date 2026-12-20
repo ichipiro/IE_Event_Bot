@@ -23,7 +23,8 @@ def setup_worker(monkeypatch):
         calls.append("fetch")
         return {"ok": True, "items": [], "next_updated_min": "2026-09-25T00:00:00Z"}
 
-    async def apply(env, state, items):
+    async def apply(env, state, items, *, delta_cursor):
+        assert delta_cursor == "2026-09-25T00:00:00Z"
         return {"ok": True}
 
     monkeypatch.setattr(entry, "run_google_delta_fetch", fetch)

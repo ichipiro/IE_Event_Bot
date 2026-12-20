@@ -3,9 +3,13 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from workers import Response
 
+import entry
+import jobs
 import state as state_module
 from entry import Default
 from state import StateStore
@@ -64,6 +68,35 @@ def test_protected_route_rejects_when_internal_token_is_missing() -> None:
 
     assert response.status == 401
     assert run(response.text()) == "unauthorized"
+
+
+@pytest.mark.parametrize("path", ["/jobs/cleanup", "/jobs/run-all"])
+def test_disabled_cleanup_never_reads_or_archives_history(monkeypatch, path):
+    env = SimpleNamespace(STATE_KV=MemoryKV(), INTERNAL_API_TOKEN="test-token",
+                          NOTION_EVENT_INTERNAL_ID="internal", CRON_ENABLE_AUTO_CLEAN="false")
+    worker = make_worker(env)
+    query = AsyncMock(return_value=[{"id": "history", "properties": {"日時": {"date": {"start": "2020-01-01"}}}}])
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(jobs, "_notion_query_all_pages", query)
+    monkeypatch.setattr(jobs, "_notion_archive_page", archive)
+    sync = AsyncMock(return_value=Response("{}"))
+    qa = AsyncMock(return_value=True)
+    reminder = AsyncMock(return_value=True)
+    monkeypatch.setattr(worker, "_run_sync_dispatch", sync)
+    monkeypatch.setattr(entry, "run_qa_notification_job", qa)
+    monkeypatch.setattr(entry, "run_day_before_reminder_job", reminder)
+
+    response = run(worker.fetch(Request("https://bot.test" + path, method="POST",
+                                        headers={"Authorization": "Bearer test-token"})))
+    payload = response_json(response)
+    assert response.status == 200 and payload["ok"] is True
+    if path == "/jobs/run-all":
+        assert sync.await_count == qa.await_count == reminder.await_count == 1
+        payload = payload["cleanup"]
+    assert payload["skipped"] is True and payload["reason"] == "disabled"
+    query.assert_not_awaited()
+    archive.assert_not_awaited()
+    assert "cleanup:last_epoch" not in env.STATE_KV.data
 
 
 def test_webhook_rejects_when_channel_token_secret_is_missing() -> None:

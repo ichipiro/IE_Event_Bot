@@ -27,6 +27,13 @@ def _targets(env):
     return qa._target_fingerprints(env.NOTION_QA_ID, env.DISCORD_GUILD_ID, env.QA_CHANNEL_ID)
 
 
+def _cache_metadata(owner):
+    return {
+        "_first_qa_run": False,
+        "_qa_db_sha256": owner["target_fingerprints"]["notion_qa_database_id_sha256"],
+    }
+
+
 async def _save(store, owner):
     await store.put_e2e_manifest(SERVICE, owner)
 
@@ -83,8 +90,10 @@ class _OwnedKV:
         await self.get(key)
         data = json.loads(value)
         if key == "qa_cache":
-            _require(isinstance(data, dict) and set(data) == set(self.owner["pages"]) | {"_first_qa_run"}
-                     and data.get("_first_qa_run") is False, "qa_normal_cache_invalid")
+            metadata = _cache_metadata(self.owner)
+            _require(isinstance(data, dict) and set(data) == set(self.owner["pages"]) | set(metadata)
+                     and data.get("_first_qa_run") is False
+                     and data.get("_qa_db_sha256") == metadata["_qa_db_sha256"], "qa_normal_cache_invalid")
         digest = qa._fingerprint(value)
         self.owner["writes"].setdefault(key, []).append(digest)
         await _save(self.store, self.owner)
@@ -228,14 +237,14 @@ async def _job(env, store, owner, phase, request):
         _require(len(failed) == 1 and failed[0] in owner["pages"], "qa_normal_failed_id_invalid")
         old_cache = owner["cache"]
         pages = await _inputs(env, owner)
-        owner["cache"] = {"_first_qa_run": False, **{
+        owner["cache"] = _cache_metadata(owner) | {
             p["id"]: old_cache[p["id"]] if p["id"] in failed else p["last_edited_time"] for p in pages
-        }}
+        }
         return
     _require(response.status == 200 and detail.get("ok") is True
              and detail.get("first_run") is (phase == "first"), "qa_normal_job_failed")
     pages = await _inputs(env, owner)
-    owner["cache"] = {"_first_qa_run": False, **{p["id"]: p["last_edited_time"] for p in pages}}
+    owner["cache"] = _cache_metadata(owner) | {p["id"]: p["last_edited_time"] for p in pages}
     owner["stages"][f"qa_normal_{phase}"] = 200
 
 

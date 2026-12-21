@@ -3,6 +3,7 @@ import json
 import math
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from typing import Any, cast
 
 from workers import fetch as _runtime_fetch
@@ -311,8 +312,11 @@ async def _run_qa_notification_pages(
     cache = await state.get_json("qa_cache", {}) if state.enabled() else {}
     if not isinstance(cache, dict):
         cache = {}
-    first_run = bool(cache.get("_first_qa_run", True))
-    new_cache: dict[str, str | bool] = {"_first_qa_run": False}
+    # 旧形式や別DBのキャッシュでは、既存の未回答を一斉通知せず基準を作り直す。
+    database_id = _env_text(env, "NOTION_QA_ID").lower().replace("-", "")
+    db_hash = sha256(database_id.encode("utf-8")).hexdigest()
+    first_run = cache.get("_first_qa_run") is not False or cache.get("_qa_db_sha256") != db_hash
+    new_cache: dict[str, str | bool] = {"_first_qa_run": False, "_qa_db_sha256": db_hash}
     had_error = False
     failed_page_ids = []
 
@@ -368,7 +372,7 @@ async def _run_qa_notification_pages(
 async def run_qa_notification_job(env, state, return_detail: bool = False):
     """
     QA通知ジョブ本体。
-    - 初回実行時は通知せずキャッシュのみ初期化
+    - 初回・参照DB変更時は採番後に通知せずキャッシュを初期化
     - 最終更新時刻が変わったページのみ判定
     - 回答が空の質問だけ Discord 通知
     """

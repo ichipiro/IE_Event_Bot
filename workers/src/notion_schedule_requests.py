@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from event_settings import SettingsError, settings_enabled
 from google_auth import get_google_access_token
 from google_recurring import RECURRING_STATE_KEY
 from google_schedule_update import (
@@ -72,11 +73,16 @@ async def _mapped_targets(env, state, calendar_id: str) -> dict[str, tuple[str, 
                 if (isinstance(series_id, str) and isinstance(entry, dict)
                         and isinstance(entry.get("selected_id"), str) and entry["selected_id"]):
                     selected[entry["selected_id"]] = series_id
+    rules = await state.get_series_rules() if settings_enabled(env) else {}
+    for rule in rules.values():
+        # 未照合のIDを、Discordを取り下げ済みの開催回とは扱わない。
+        rule.resolved_discord_id(discord_mapping)
+    without_discord = {gid for gid, sid in selected.items() if sid in rules and not rules[sid].options.discord}
     targets = {}
     duplicate_pages = set()
     for event_id, page_id in mapping.items():
         if (not isinstance(event_id, str) or not event_id or not isinstance(page_id, str) or not page_id
-                or not discord_mapping.get(event_id)):
+                or (not discord_mapping.get(event_id) and event_id not in without_discord)):
             continue
         page_key = _canonical_id(page_id)
         if page_key in targets:
@@ -212,6 +218,6 @@ async def apply_notion_schedule_requests(env, state, check_owner: CheckOwner) ->
         if next_cursor is not None or saved is not None:
             await check_owner()
             await state.put_json_if_changed(_SCAN_KEY, {**scope, "cursor": next_cursor})
-    except NotionScheduleError as exc:
+    except (NotionScheduleError, SettingsError) as exc:
         batch.errors.append(str(exc))
     return batch

@@ -5,6 +5,7 @@ from typing import Any
 
 from workers import fetch as _runtime_fetch
 
+from event_settings import SettingsError, settings_enabled
 from google_auth import get_google_access_token
 from google_recurring import (
     RECURRING_STATE_KEY, RecurringError, prepare_recurring_state, select_recurring_events,
@@ -161,7 +162,7 @@ async def run_google_delta_fetch(
             recurring_state, bootstrap = prepare_recurring_state(
                 calendar_id, previous_recurring,
             )
-        except RecurringError as exc:
+        except (RecurringError, SettingsError) as exc:
             return {"ok": False, "error": str(exc), "events": 0}
 
     updated_min = await state.get_sync_updated_min() if state.enabled() else None
@@ -235,11 +236,12 @@ async def run_google_delta_fetch(
                     and cutoff is not None and edited >= cutoff)
             )]
         try:
+            rules = await state.get_series_rules() if settings_enabled(env) else None
             events, recurring_state, selected_ids = await select_recurring_events(
                 calendar_id, bearer_token, recurring_state, events,
-                now_utc=now_utc or datetime.now(timezone.utc), fetch_impl=fetch_impl or fetch,
+                now_utc=now_utc or datetime.now(timezone.utc), fetch_impl=fetch_impl or fetch, rules=rules,
             )
-        except RecurringError as exc:
+        except (RecurringError, SettingsError) as exc:
             return {"ok": False, "error": str(exc), "events": 0}
         result_extra = {"recurring_state": recurring_state, "recurring_selected_ids": selected_ids}
     # カーソル保存

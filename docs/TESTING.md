@@ -612,6 +612,8 @@ prepare 1回・advance 7回・verify 1回で、固定KV障害7ケースとTTLケ
 
 ## 通常Q&Aジョブの共有状態E2E
 
+`tests/test_jobs.py` は旧キャッシュを残したままの 404 からの復旧、参照 DB 切り替え時の初回通知抑止、空の一覧で初期化した後の新規質問の通知をローカルで検証する。`tests/test_e2e_qa_normal.py` は対象 DB の指紋が欠落・不一致のキャッシュを専用環境の書き込み前に拒否することも確認する。
+
 `deploy-and-qa-normal-smoke` は既存の専用Worker・Q&A DB・Discordチャンネルを使う。
 開始時にDBが空であり、通常名の `qa_cache` と `result:job_qa_check` が未設定であることを要求する。
 3件（回答済み・番号41が1件、未回答・番号未設定が2件）を作成し、次の5段階と各段階の別HTTP読戻しを実行する。

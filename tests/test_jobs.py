@@ -3,13 +3,19 @@
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from workers import Response
 
 import jobs
+from entry import Application
 from state import StateStore
 from tests.fakes import MemoryKV
+
+
+QA_DB_ID = "a" * 32
 
 
 def run(coroutine):
@@ -42,6 +48,7 @@ def test_qa_page_processor_seeds_then_notifies_only_updated_unanswered_page(
     monkeypatch.setattr(jobs, "fetch", fake_fetch)
     env = SimpleNamespace(
         DISCORD_TOKEN="bot-token",
+        NOTION_QA_ID=QA_DB_ID,
         QA_CHANNEL_ID="qa-channel-id",
         STATE_KV=MemoryKV(),
     )
@@ -97,8 +104,66 @@ def test_qa_page_processor_seeds_then_notifies_only_updated_unanswered_page(
     ]
     assert json.loads(env.STATE_KV.data["qa_cache"]) == {
         "_first_qa_run": False,
+        "_qa_db_sha256": sha256(QA_DB_ID.encode()).hexdigest(),
         "qa-page-id": "2026-09-02T00:00:01.000Z",
     }
+
+
+def test_qa_cron_reseeds_legacy_cache_silently_after_404() -> None:
+    legacy = json.dumps({"_first_qa_run": False})
+    kv = MemoryKV({"qa_cache": legacy})
+    query = AsyncMock(return_value=Response("{}", status=404))
+    send = AsyncMock(return_value=True)
+    env = SimpleNamespace(
+        NOTION_QA_ID=QA_DB_ID, NOTION_TOKEN="test", QA_CHANNEL_ID="qa-channel-id", STATE_KV=kv,
+        CRON_ENABLE_SYNC="false", CRON_ENABLE_REMINDER="false", CRON_ENABLE_AUTO_CLEAN="false",
+        _job_notion_query_fetch=query, _job_send_message=send,
+    )
+    worker = Application(env)
+    assert run(worker.scheduled(None, env, None))[0]["status"] == 500
+    assert kv.data["qa_cache"] == legacy
+
+    pages = [dict(qa_page(edited_at="2026-09-01T00:00:00Z", question="既存"), id=f"p{i}") for i in range(3)]
+    query.return_value = Response(json.dumps({"results": pages, "has_more": False}))
+    for first_run in (True, False):
+        assert run(worker.scheduled(None, env, None))[0]["status"] == 200
+        send.assert_not_awaited()
+        assert json.loads(kv.data["result:job_qa_check"])["payload"]["first_run"] is first_run
+    cache = json.loads(kv.data["qa_cache"])
+    assert all(cache[p["id"]] == p["last_edited_time"] for p in pages)
+
+
+def test_qa_db_switch_suppresses_backlog_but_not_subsequent_changes() -> None:
+    send = AsyncMock(return_value=True)
+    env = SimpleNamespace(NOTION_QA_ID=QA_DB_ID, STATE_KV=MemoryKV(), _job_send_message=send)
+    state = StateStore(env)
+    old = dict(qa_page(edited_at="2026-09-01T00:00:00Z", question="旧DB"), id="old")
+    assert run(jobs._run_qa_notification_pages(env, state, [old]))
+
+    env.NOTION_QA_ID = "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"
+    existing = qa_page(edited_at="2026-09-02T00:00:00Z", question="既存")
+    assert run(jobs._run_qa_notification_pages(env, state, [existing]))
+    send.assert_not_awaited()
+    assert "old" not in json.loads(env.STATE_KV.data["qa_cache"])
+
+    env.NOTION_QA_ID = env.NOTION_QA_ID.lower().replace("-", "")
+    edited = qa_page(edited_at="2026-09-03T00:00:00Z", question="更新分")
+    new = dict(qa_page(edited_at="2026-09-03T00:00:00Z", question="新規分"), id="new")
+    for _ in range(2):
+        assert run(jobs._run_qa_notification_pages(env, state, [edited, new]))
+    assert send.await_count == 2
+    assert "更新分" in send.await_args_list[0].args[2]
+    assert "新規分" in send.await_args_list[1].args[2]
+
+
+def test_qa_empty_first_scan_does_not_suppress_next_new_question() -> None:
+    send = AsyncMock(return_value=True)
+    env = SimpleNamespace(NOTION_QA_ID=QA_DB_ID, STATE_KV=MemoryKV(), _job_send_message=send)
+    state = StateStore(env)
+    assert run(jobs._run_qa_notification_pages(env, state, []))
+    new = qa_page(edited_at="2026-09-02T00:00:00Z", question="最初の質問")
+    assert run(jobs._run_qa_notification_pages(env, state, [new]))
+    send.assert_awaited_once()
 
 
 def test_qa_page_processor_does_not_notify_answered_page(monkeypatch) -> None:
@@ -111,12 +176,14 @@ def test_qa_page_processor_does_not_notify_answered_page(monkeypatch) -> None:
     monkeypatch.setattr(jobs, "fetch", fake_fetch)
     env = SimpleNamespace(
         DISCORD_TOKEN="bot-token",
+        NOTION_QA_ID=QA_DB_ID,
         QA_CHANNEL_ID="qa-channel-id",
         STATE_KV=MemoryKV(
             {
                 "qa_cache": json.dumps(
                     {
                         "_first_qa_run": False,
+                        "_qa_db_sha256": sha256(QA_DB_ID.encode()).hexdigest(),
                         "qa-page-id": "2026-09-02T00:00:00.000Z",
                     }
                 )

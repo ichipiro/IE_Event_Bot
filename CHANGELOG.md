@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.12.0...v0.12.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **qa:** Q&Aの参照DBを修正し、切り替え時の一斉通知を防ぐ ([1086692](https://github.com/ichipiro/IE_Event_Bot/commit/1086692ef710d71d9262c70677845ca13f73664a))
+* **qa:** Q&Aの参照DBを修正し、切り替え時の一斉通知を防ぐ ([07a1344](https://github.com/ichipiro/IE_Event_Bot/commit/07a1344052a32709a42d9f0be11d80e6de48280c))
+
 ## [0.12.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.11.0...v0.12.0) (2026-12-20)
 
 

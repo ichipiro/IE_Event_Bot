@@ -80,9 +80,9 @@ def test_lists_only_active_rows_belonging_to_external_database(monkeypatch, env)
     assert calendar.public_calendar_configured(env)
     result = _read(env)
     assert {day: [event.title for event in events] for day, events in result.items()} == {
-        18: ["外部公開イベント"], 20: ["次ページの公開イベント"],
+        18: ["保存済みの定例会", "外部公開イベント"], 20: ["次ページの公開イベント"],
     }
-    event = result[18][0]
+    event = result[18][1]
     assert event.location == "公開会場" and event.discord_url is None
     assert event.start.isoformat() == "2028-02-18T15:00:00+09:00"
     assert result[20][0].end == date(2028, 2, 21)

@@ -27,6 +27,18 @@ from jobs import (
 REMINDER_MANIFEST_SERVICE = "reminder"
 
 
+class _ReminderEnv:
+    """所有する単発イベントだけを検証し、通常のシリーズ台帳を参照しない。"""
+
+    EVENT_SETTINGS_ENABLED = "false"
+
+    def __init__(self, env):
+        self._env = env
+
+    def __getattr__(self, key):
+        return getattr(self._env, key)
+
+
 class _EphemeralReminderState:
     """reminder cacheを1回のprobe内だけに閉じ込める状態アダプター。"""
 
@@ -584,7 +596,7 @@ async def run_reminder_probe(env, state, run_id: str | None = None) -> dict:
     if not error:
         try:
             detail = await _run_reminder_events(
-                env,
+                _ReminderEnv(env),
                 reminder_state,
                 [event],
                 now_utc=probe_now,
@@ -656,7 +668,7 @@ async def run_reminder_probe(env, state, run_id: str | None = None) -> dict:
     if not error:
         try:
             duplicate_detail = await _run_reminder_events(
-                env,
+                _ReminderEnv(env),
                 reminder_state,
                 [event],
                 now_utc=probe_now,

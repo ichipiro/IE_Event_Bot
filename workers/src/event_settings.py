@@ -1,0 +1,242 @@
+"""繰り返し予定の公開・通知設定。名前ではなくCalendar・Guild・シリーズIDで識別する。"""
+
+import hashlib
+import json
+import re
+from dataclasses import asdict, dataclass, replace
+
+
+class SettingsError(RuntimeError):
+    """公開可否を確認できないときは既定の公開設定へ戻さない。"""
+
+
+def settings_enabled(env) -> bool:
+    return str(getattr(env, "EVENT_SETTINGS_ENABLED", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def settings_scope(env) -> str:
+    calendar = str(getattr(env, "GOOGLE_CALENDAR_ID", "") or "").strip()
+    guild = str(getattr(env, "DISCORD_GUILD_ID", "") or "").strip()
+    if not calendar or not guild:
+        raise SettingsError("event_settings_scope_missing")
+    return hashlib.sha256(json.dumps([calendar, guild]).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class EventOptions:
+    public: bool = True
+    discord: bool = True
+    creation: bool = True
+    reminder: bool = True
+    same_day: bool = False
+    hour: int = 9
+    creation_channel: str = ""
+    reminder_channel: str = ""
+
+    def __post_init__(self):
+        if (not all(type(value) is bool for value in (
+                self.public, self.discord, self.creation, self.reminder, self.same_day))
+                or type(self.hour) is not int or not 0 <= self.hour <= 23
+                or not all(isinstance(value, str) and (not value or re.fullmatch(r"[1-9][0-9]{0,19}", value))
+                           for value in (self.creation_channel, self.reminder_channel))):
+            raise SettingsError("event_settings_invalid")
+
+
+@dataclass(frozen=True)
+class SeriesRule:
+    options: EventOptions = EventOptions()
+    revision: int = 0
+    notice_revision: int = 0
+    projection_revision: int = 0
+    # KVの反映待ちでも送信先と意図的な削除を判別する。
+    google_id: str = ""
+    discord_id: str = ""
+    all_day: bool = False
+    withdrawn_id: str = ""
+    binding_pending: bool = False
+
+    def resolved_discord_id(self, mapping: dict) -> str:
+        """初回の照合待ちを、同期で確認済みのDiscord未登録と区別する。"""
+        mapped = mapping.get(self.google_id, "")
+        if self.binding_pending and not mapped:
+            raise SettingsError("event_settings_binding_pending")
+        if self.discord_id and mapped and mapped not in (self.discord_id, self.withdrawn_id):
+            raise SettingsError("event_settings_registry_invalid")
+        return self.discord_id or mapped
+
+    @classmethod
+    def decode(cls, data: dict) -> "SeriesRule":
+        try:
+            values = dict(data)
+            options = values.pop("options")
+            if set(options) != set(EventOptions.__dataclass_fields__):
+                raise SettingsError("event_settings_invalid")
+            rule = cls(options=EventOptions(**options), **values)
+        except (ValueError, TypeError, KeyError):
+            raise SettingsError("event_settings_invalid") from None
+        if (type(rule.revision) is not int or rule.revision < 1 or type(rule.all_day) is not bool
+                or type(rule.notice_revision) is not int or not 0 <= rule.notice_revision <= rule.revision
+                or type(rule.projection_revision) is not int or not 0 <= rule.projection_revision <= rule.revision
+                or not all(isinstance(value, str) for value in (rule.google_id, rule.discord_id, rule.withdrawn_id))
+                or (rule.discord_id and not rule.google_id) or type(rule.binding_pending) is not bool
+                or (rule.binding_pending and (not rule.google_id or rule.discord_id or rule.withdrawn_id))):
+            raise SettingsError("event_settings_invalid")
+        return rule
+
+
+def decode_rules(data) -> dict[str, SeriesRule]:
+    if not isinstance(data, dict) or not all(isinstance(key, str) and key for key in data):
+        raise SettingsError("event_settings_invalid")
+    return {key: SeriesRule.decode(row) for key, row in data.items()}
+
+
+def validate_registry(registry: dict) -> None:
+    """設定・通知に使う項目を検証する。旧台帳には日程や反映版がない。"""
+    if (type(registry.get("version")) is not int or registry["version"] != 1
+            or not isinstance(registry.get("calendar_id"), str) or not registry["calendar_id"].strip()
+            or not isinstance(registry.get("series"), dict)):
+        raise SettingsError("event_settings_registry_invalid")
+    selected = set()
+    for sid, entry in registry["series"].items():
+        if not sid.strip() or not isinstance(entry, dict):
+            raise SettingsError("event_settings_registry_invalid")
+        google_id = entry.get("selected_id")
+        if not isinstance(google_id, str) or google_id.strip() != google_id or google_id in selected:
+            raise SettingsError("event_settings_registry_invalid")
+        if google_id:
+            selected.add(google_id)
+        schedule = entry.get("schedule")
+        if schedule is not None and (not isinstance(schedule, dict) or not isinstance(schedule.get("start"), dict)):
+            raise SettingsError("event_settings_registry_invalid")
+        if "apply_pending" in entry and type(entry["apply_pending"]) is not bool:
+            raise SettingsError("event_settings_registry_invalid")
+        if "projection" in entry:
+            projection = entry["projection"]
+            if (not isinstance(projection, list) or len(projection) != 3
+                    or type(projection[0]) is not bool or type(projection[1]) is not bool
+                    or type(projection[2]) is not int or projection[2] < 0):
+                raise SettingsError("event_settings_registry_invalid")
+
+
+def selected_binding(entry: dict, mapping: dict) -> dict:
+    """同期台帳と対応表に記録済みの開催回だけを設定に結び付ける。"""
+    google_id = entry["selected_id"]
+    discord_id = mapping.get(google_id, "") if google_id else ""
+    start = (entry.get("schedule") or {}).get("start", {})
+    if discord_id and any(gid != google_id and did == discord_id for gid, did in mapping.items()):
+        raise SettingsError("event_settings_registry_invalid")
+    return {"google_id": google_id, "discord_id": discord_id, "all_day": bool(start.get("date"))}
+
+
+async def settings_action(storage, payload: dict, *, locked: bool) -> tuple[dict, int]:
+    """global DO内の同期ロックと版を確認してから、対象シリーズだけを更新する。"""
+    scope = payload.get("scope")
+    if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
+        return {"ok": False, "error": "event_settings_scope_invalid"}, 400
+    key = f"event-settings:{scope}"
+    raw = await storage.get(key)
+    if not isinstance(raw, str) and str(raw) in ("jsundefined", "jsnull"):
+        raw = None
+    try:
+        if raw is not None and not isinstance(raw, str):
+            raise SettingsError("event_settings_invalid")
+        data = json.loads(raw) if raw is not None else {}
+        rules = decode_rules(data)
+        if payload["action"] == "get_event_settings":
+            return {"ok": True, "rules": data}, 200
+        series_id = payload["series_id"]
+        if not isinstance(series_id, str) or not series_id or len(series_id) > 1024:
+            raise SettingsError("event_settings_invalid")
+        old = rules.get(series_id, SeriesRule())
+        if type(payload.get("revision")) is not int or old.revision != payload["revision"]:
+            return {"ok": False, "error": "event_settings_conflict"}, 409
+        registration_key = f"event-registration:{scope}:{hashlib.sha256(series_id.encode()).hexdigest()}"
+        if payload["action"] == "record_event_registration":
+            google_id = payload["google_id"]
+            if old.revision or not isinstance(google_id, str) or not google_id or type(payload["skipped"]) is not bool:
+                raise SettingsError("event_settings_invalid")
+            # 登録試行後はKVが古くても、その回を再び「未登録」とは認定しない。
+            previous = await storage.get(registration_key)
+            status = ("skipped:" if payload["skipped"] else "attempted:") + google_id
+            if previous != status and previous != "attempted:" + google_id:
+                await storage.put(registration_key, status)
+            return {"ok": True}, 200
+        if payload["action"] == "save_event_settings":
+            if locked:
+                return {"ok": False, "error": "sync_in_progress"}, 409
+            if set(payload["options"]) != set(EventOptions.__dataclass_fields__):
+                raise SettingsError("event_settings_invalid")
+            updated = replace(old, options=EventOptions(**payload["options"]), revision=old.revision + 1)
+            if not old.revision and "binding" in payload:
+                binding = payload["binding"]
+                pending = bool(binding["google_id"] and not binding["discord_id"])
+                if pending:
+                    pending = await storage.get(registration_key) != "skipped:" + binding["google_id"]
+                updated = replace(updated, google_id=binding["google_id"], discord_id=binding["discord_id"],
+                                  all_day=binding["all_day"], binding_pending=pending)
+            if not old.revision or old.options.public != updated.options.public or old.options.discord != updated.options.discord:
+                updated = replace(updated, projection_revision=updated.revision)
+            if any(getattr(old.options, field) != getattr(updated.options, field)
+                   for field in ("discord", "creation", "creation_channel")):
+                updated = replace(updated, notice_revision=updated.revision)
+        else:
+            if not old.revision:
+                raise SettingsError("event_settings_invalid")
+            updated = replace(old, google_id=payload["google_id"], discord_id=payload["discord_id"],
+                              all_day=payload["all_day"], binding_pending=False)
+            if not old.options.discord and updated.discord_id:
+                updated = replace(updated, withdrawn_id=updated.discord_id)
+            elif updated.discord_id and updated.discord_id == old.withdrawn_id:
+                # 削除失敗後に再開し、同じDiscord予定の存在を確認できた。
+                updated = replace(updated, withdrawn_id="")
+        data[series_id] = asdict(updated)
+        SeriesRule.decode(data[series_id])
+    except (SettingsError, TypeError, ValueError, KeyError):
+        return {"ok": False, "error": "event_settings_invalid"}, 400
+    if old != updated:
+        await storage.put(key, json.dumps(data, separators=(",", ":")))
+    if payload["action"] == "save_event_settings":
+        return {"ok": True, "rule": data[series_id]}, 200
+    return {"ok": True}, 200
+
+
+async def discord_series(env, state) -> tuple[dict[str, str], dict[str, str], dict[str, SeriesRule]]:
+    """現在の選出回・既知の対応・設定をDiscord予定IDで引く。"""
+    rules = await state.get_series_rules() if settings_enabled(env) else {}
+    if (str(getattr(env, "GOOGLE_RECURRING_NEXT_ONLY", "")).strip().lower() not in ("1", "true", "yes", "on")
+            or not state.enabled()):
+        return {}, {}, {}
+    registry = await state.get_json("sync:google_recurring", {})
+    selected, by_discord = {}, {}
+    current = (isinstance(registry, dict) and registry.get("version") == 1
+               and registry.get("calendar_id") == str(getattr(env, "GOOGLE_CALENDAR_ID", "")).strip()
+               and isinstance(registry.get("series"), dict))
+    # 台帳だけが未反映でも、対応表とDOの矛盾を見落とさない。
+    mapping = await state.get_gcal_discord_map() if current or settings_enabled(env) else {}
+    known = {str(did): str(gid) for gid, did in mapping.items() if gid and did}
+    if settings_enabled(env) and len(known) != len(mapping):
+        raise SettingsError("event_settings_registry_invalid")
+    if current:
+        for series_id, entry in registry["series"].items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("selected_id"), str):
+                if series_id in rules:
+                    raise SettingsError("event_settings_registry_invalid")
+                continue
+            google_id = entry.get("selected_id")
+            discord_id = mapping.get(google_id) if google_id else None
+            if discord_id:
+                selected[discord_id] = google_id
+                if series_id in rules:
+                    by_discord[discord_id] = replace(rules[series_id], **selected_binding(entry, mapping))
+    elif any(not rule.google_id for rule in rules.values()):
+        raise SettingsError("event_settings_registry_invalid")
+    for rule in rules.values():
+        discord_id = rule.resolved_discord_id(mapping)
+        if discord_id and rule.google_id:
+            if known.get(discord_id, rule.google_id) != rule.google_id:
+                raise SettingsError("event_settings_registry_invalid")
+            selected[discord_id] = rule.google_id
+            by_discord[discord_id] = rule
+        if rule.withdrawn_id:
+            by_discord[rule.withdrawn_id] = replace(rule, options=replace(rule.options, discord=False))
+    return selected, known, by_discord

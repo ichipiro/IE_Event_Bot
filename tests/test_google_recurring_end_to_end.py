@@ -14,7 +14,7 @@ import google_calendar_sync
 from entry import Default
 from google_recurring import RECURRING_STATE_KEY
 from tests.conftest import Response
-from tests.fakes import MemoryKV, Request
+from tests.fakes import MemoryKV, Request, make_sync_coordinator_namespace
 
 
 CALENDAR_PATH = "/calendar/v3/calendars/test-calendar/events"
@@ -47,7 +47,7 @@ class RecurringScenario:
             NOTION_TOKEN="test-notion", NOTION_EVENT_INTERNAL_ID="internal-db",
             NOTION_EVENT_ID="public-db", INTERNAL_API_TOKEN="test-worker",
             EVENT_CREATE_CHANNEL_ID="default-channel", EVENT_CREATE_ROLE_ID="test-role",
-            REGULAR_MEETING_CHANNEL_ID="meeting-channel",
+            EVENT_SETTINGS_ENABLED="true", SYNC_COORDINATOR=make_sync_coordinator_namespace(),
             CRON_ENABLE_QA="false", CRON_ENABLE_REMINDER="false", CRON_ENABLE_AUTO_CLEAN="false",
         )
         self.now = datetime.fromisoformat("2099-04-13T09:00:00+09:00")
@@ -62,6 +62,9 @@ class RecurringScenario:
         }]
         self.notion = {}
         self.discord = {}
+        self.discord_serial = 0
+        self.deletes = []
+        self.delete_status = 204
         self.messages = []
 
         class Clock(datetime):
@@ -138,9 +141,19 @@ class RecurringScenario:
             if method == "GET":
                 return response(list(self.discord.values()))
             assert method == "POST"
-            discord_id = f"discord-{len(self.discord) + 1}"
+            self.discord_serial += 1
+            discord_id = f"discord-{self.discord_serial}"
             self.discord[discord_id] = {"id": discord_id, "status": 1, **body}
             return response(self.discord[discord_id])
+        if path.startswith(DISCORD_EVENTS_PATH + "/") and method == "GET":
+            event = self.discord.get(path.rsplit("/", 1)[1])
+            return response(event or {}, 200 if event else 404)
+        if path.startswith(DISCORD_EVENTS_PATH + "/") and method == "DELETE":
+            event_id = path.rsplit("/", 1)[1]
+            self.deletes.append(event_id)
+            if self.delete_status in (204, 404):
+                self.discord.pop(event_id, None)
+            return response({}, self.delete_status)
         if path.startswith(DISCORD_EVENTS_PATH + "/") and method == "PATCH":
             event = self.discord[path.rsplit("/", 1)[1]]
             event.update(body)
@@ -167,8 +180,12 @@ class RecurringScenario:
         assert result == [{"path": "/sync/all", "ok": True, "status": 200}]
 
     def notion_google_ids(self):
-        assert {page["parent"]["database_id"] for page in self.notion.values()} == {"internal-db"}
-        return [google_apply_sync._notion_extract_rich_text(page, "GoogleイベントID") for page in self.notion.values()]
+        def ids(database):
+            return [google_apply_sync._notion_extract_rich_text(page, "GoogleイベントID") for page in self.notion.values()
+                    if page["parent"]["database_id"] == database and not page.get("archived")]
+
+        assert ids("internal-db") == ids("public-db")
+        return ids("internal-db")
 
 
 @pytest.mark.parametrize("refresh", ["none", "parent_change", "legacy_schedule"])
@@ -204,7 +221,7 @@ def test_meeting_advances_at_start_time_next_day(monkeypatch, refresh):
     scenario.run_cron()
     assert scenario.notion_google_ids() == ["first", "second"]
     assert [event["status"] for event in scenario.discord.values()] == [3, 1]
-    assert [message["channel"] for message in scenario.messages] == ["meeting-channel", "meeting-channel"]
+    assert [message["channel"] for message in scenario.messages] == ["default-channel", "default-channel"]
 
 
 def test_earlier_start_advances_without_cancelling_previous_meeting(monkeypatch):
@@ -250,6 +267,6 @@ def test_google_reschedule_updates_existing_meeting_and_notifies_once(monkeypatc
     assert datetime.fromisoformat(discord_start.replace("Z", "+00:00")) == expected_start
     assert datetime.fromisoformat(notion_start.replace("Z", "+00:00")) == expected_start
     assert len(scenario.messages) == 2
-    assert scenario.messages[-1]["channel"] == "meeting-channel"
+    assert scenario.messages[-1]["channel"] == "default-channel"
     assert "日程が変更" in scenario.messages[-1]["content"]
     assert f"<t:{int(expected_start.timestamp())}:F>" in scenario.messages[-1]["content"]

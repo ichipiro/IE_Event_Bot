@@ -100,6 +100,8 @@ class _OwnedKV:
 
 
 class _JobEnv:
+    EVENT_SETTINGS_ENABLED = "false"
+
     def __init__(self, env, kv):
         self._env = env
         self.STATE_KV = kv

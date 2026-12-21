@@ -120,6 +120,12 @@ notion_calendar_data.fetch = _notion_fetch
 class Default(Application):
     async def fetch(self, request):
         path = urlsplit(request.url).path
+        if request.method == "POST" and path == "/test/series":
+            await self.env.STATE_KV.put("sync:google_recurring", json.dumps({
+                "version": 1, "calendar_id": "calendar-browser-test",
+                "series": {"local-series": {"title": "勉強会", "selected_id": "local-event"}},
+            }))
+            return _json({})
         if request.method == "GET" and path.startswith("/test/discord-message/"):
             message = _messages.get(path.removeprefix("/test/discord-message/"))
             return _json(message, status=200 if message else 404)

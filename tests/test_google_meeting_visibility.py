@@ -1,4 +1,4 @@
-"""Googleの定例会を外部Notionから除外し、対応IDを保持する。"""
+"""Googleのシリーズ設定で外部Notionから除外し、対応IDを保持する。"""
 
 import asyncio
 import json
@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 import google_apply_sync as apply
+from event_settings import EventOptions
 from state import StateStore
-from tests.fakes import MemoryKV
+from tests.fakes import MemoryKV, make_sync_coordinator_namespace
 from tests.test_google_sync_pipeline import QUEUE, event
 
 
@@ -99,6 +100,12 @@ class VisibilityScenario:
         }.items():
             monkeypatch.setattr(apply, name, callback)
 
+    def private_series(self):
+        self.env.EVENT_SETTINGS_ENABLED = self.env.GOOGLE_RECURRING_NEXT_ONLY = "true"
+        self.env.GOOGLE_CALENDAR_ID = "test-calendar"
+        self.env.SYNC_COORDINATOR = make_sync_coordinator_namespace()
+        asyncio.run(StateStore(self.env).save_series_rule("private", 0, EventOptions(public=False)))
+
     def seed_page(self, page_id, database, google_id="google-event", *, message_id=""):
         self.pages[page_id] = {
             "id": page_id, "parent": {"database_id": database}, "google_id": google_id,
@@ -117,9 +124,10 @@ class VisibilityScenario:
         return asyncio.run(apply.apply_google_events(self.env, StateStore(self.env), list(events)))
 
 
-def test_new_meeting_syncs_internal_and_discord_without_public_page(monkeypatch):
+def test_private_series_syncs_internal_and_discord_without_public_page(monkeypatch):
     scenario = VisibilityScenario(monkeypatch)
-    result = scenario.run(event("google-event", summary="11月定例会"))
+    scenario.private_series()
+    result = scenario.run(event("google-event", summary="交流会", recurringEventId="private"))
 
     assert result["ok"] is True
     assert ("create", EXTERNAL_DB) not in scenario.calls
@@ -128,9 +136,11 @@ def test_new_meeting_syncs_internal_and_discord_without_public_page(monkeypatch)
     assert json.loads(scenario.env.STATE_KV.data["map:gcal_notion"])["external"] == {}
 
 
-def test_normal_event_still_syncs_public_page(monkeypatch):
+@pytest.mark.parametrize("name", ["定例会", "交流会"])
+def test_default_publication_is_independent_of_name(monkeypatch, name):
     scenario = VisibilityScenario(monkeypatch)
-    assert scenario.run(event("google-event", summary="交流会"))["ok"] is True
+    scenario.private_series()
+    assert scenario.run(event("google-event", summary=name, recurringEventId="other"))["ok"] is True
     assert ("create", EXTERNAL_DB) in scenario.calls
 
 
@@ -140,7 +150,8 @@ def test_existing_public_meeting_is_archived_without_later_writeback(monkeypatch
     scenario.seed_external_map("public")
     scenario.discord["discord-existing"] = {}
 
-    assert scenario.run(event("google-event", summary="定例会"))["ok"] is True
+    scenario.private_series()
+    assert scenario.run(event("google-event", summary="定例会", recurringEventId="private"))["ok"] is True
     assert scenario.pages["public"]["archived"] is True
     assert ("update", "public") not in scenario.calls
     assert ("discord", "POST") not in scenario.calls
@@ -156,7 +167,8 @@ def test_already_hidden_public_page_does_not_need_another_archive(monkeypatch, f
     scenario.discord["discord-existing"] = {}
     scenario.fail_archive = True
 
-    assert scenario.run(event("google-event", summary="定例会"))["ok"] is True
+    scenario.private_series()
+    assert scenario.run(event("google-event", summary="定例会", recurringEventId="private"))["ok"] is True
     assert ("archive", "public") not in scenario.calls
     assert ("update", "public") not in scenario.calls
 
@@ -183,7 +195,8 @@ def test_public_archive_precedes_internal_failure_and_retains_discord_id(monkeyp
     else:
         scenario.seed_page("internal", INTERNAL_DB)
         scenario.fail_internal_update = True
-    source = event("google-event", summary="定例会")
+    scenario.private_series()
+    source = event("google-event", summary="定例会", recurringEventId="private")
 
     first = scenario.run(source)
     assert first["ok"] is False and first["pending_events"] == 1
@@ -206,7 +219,8 @@ def test_public_failure_keeps_queue_until_recovery(monkeypatch, failure):
         scenario.fail_archive = True
     else:
         scenario.fail_external_query = True
-    source = event("google-event", summary="定例会")
+    scenario.private_series()
+    source = event("google-event", summary="定例会", recurringEventId="private")
 
     first = scenario.run(source)
     assert first["ok"] is False and first["pending_events"] == 1
@@ -238,10 +252,22 @@ def test_stale_external_map_cannot_archive_another_events_page(monkeypatch, data
     scenario.seed_page("unrelated", database, "other-event", message_id="discord-other")
     scenario.seed_external_map("unrelated")
 
-    assert scenario.run(event("google-event", summary="定例会"))["ok"] is True
+    scenario.private_series()
+    assert scenario.run(event("google-event", summary="定例会", recurringEventId="private"))["ok"] is True
     assert not scenario.pages["unrelated"].get("archived")
     assert ("update", "unrelated") not in scenario.calls
     assert ("archive", "unrelated") not in scenario.calls
+
+
+def test_edited_internal_link_cannot_hide_unrelated_legacy_page(monkeypatch):
+    scenario = VisibilityScenario(monkeypatch)
+    scenario.private_series()
+    scenario.seed_page("internal", INTERNAL_DB, message_id="unrelated")
+    scenario.seed_page("other", EXTERNAL_DB, google_id="", message_id="unrelated")
+    result = scenario.run(event("google-event", recurringEventId="private"))
+    assert result["ok"] is False and result["pending_events"] == 1
+    assert not scenario.pages["other"].get("archived")
+    assert all(op == "query" for op, _ in scenario.calls)
 
 
 def test_visibility_change_keeps_ack_and_queue_order_when_deferred(monkeypatch):
@@ -260,14 +286,14 @@ def test_visibility_change_keeps_ack_and_queue_order_when_deferred(monkeypatch):
 
 
 @pytest.mark.parametrize("old_name,new_name", [("交流会", "定例会"), ("定例会", "交流会")])
-def test_new_visibility_classification_replaces_stale_queued_event(monkeypatch, old_name, new_name):
+def test_rename_replaces_stale_queued_event_without_changing_visibility(monkeypatch, old_name, new_name):
     scenario = VisibilityScenario(monkeypatch)
     scenario.env.STATE_KV.data[QUEUE] = json.dumps([event("google-event", summary=old_name)])
     source = event("google-event", summary=new_name)
 
     assert scenario.run(source)["ok"] is True
     assert next(iter(scenario.discord.values()))["name"] == new_name
-    assert (("create", EXTERNAL_DB) in scenario.calls) == (new_name == "交流会")
+    assert ("create", EXTERNAL_DB) in scenario.calls
 
 
 def test_cancellation_without_summary_supersedes_queued_meeting(monkeypatch):
@@ -295,23 +321,20 @@ def test_cancelled_meeting_archives_both_pages_and_deletes_discord(monkeypatch):
     assert not scenario.discord
 
 
-def test_truncated_discord_name_preserves_meeting_classification(monkeypatch):
+def test_truncated_discord_name_does_not_add_a_suffix(monkeypatch):
     scenario = VisibilityScenario(monkeypatch)
     source = event("google-event", summary="あ" * 100 + "定例会")
 
     assert scenario.run(source)["ok"] is True
     name = next(iter(scenario.discord.values()))["name"]
-    assert len(name) == 100 and "定例会" in name
+    assert name == "あ" * 100
 
 
-def test_too_short_discord_name_limit_keeps_meeting_for_retry(monkeypatch):
+def test_short_discord_name_limit_applies_to_all_titles(monkeypatch):
     scenario = VisibilityScenario(monkeypatch)
     scenario.env.DISCORD_NAME_LIMIT = "2"
     source = event("google-event", summary="定例会")
 
-    first = scenario.run(source)
-    assert first["ok"] is False and first["pending_events"] == 1
-    assert not scenario.discord
-    assert ("create", EXTERNAL_DB) not in scenario.calls
-    scenario.env.DISCORD_NAME_LIMIT = "100"
-    assert scenario.run()["ok"] is True
+    assert scenario.run(source)["ok"] is True
+    assert next(iter(scenario.discord.values()))["name"] == "定例"
+    assert ("create", EXTERNAL_DB) in scenario.calls

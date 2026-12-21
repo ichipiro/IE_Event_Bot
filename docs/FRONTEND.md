@@ -12,11 +12,11 @@
 | --- | --- | --- |
 | 状態確認 | `GET /health` | Worker と KV バインディングの基本確認 |
 | Webhook | `POST /gcal/webhook` | Google Calendar 通知の受信 |
-| Discord | `POST /discord/interactions` | 内部イベント DB の月表示、ボタン・日付メニューの操作 |
+| Discord | `POST /discord/interactions` | `/calendar` と `/event-settings`、各画面のボタン・メニューの操作 |
 | カレンダー | `GET /calendar` | 外部公開予定の月表示と日別詳細 |
 | Discord Activity | `GET /`、`GET /activity` | 内部イベント DB の月表示と日別詳細 |
 | 同期 | `/sync/*`、`/gcal/sync` | 手動同期 |
-| 管理 | `/admin/*` | トークン投入、watch、診断 |
+| 管理 | `/admin/*` | トークン投入、watch、診断、コマンド登録、外部 DB 整理候補の確認 |
 | ジョブ | `/jobs/*` | Q&A、リマインド、クリーンアップ |
 
 認可要件は `docs/SECURITY.md` を参照する。
@@ -25,6 +25,12 @@
 
 - 運用者は状態確認、同期、管理、ジョブの HTTP API を使う。実行結果は HTTP ステータスと、必要に応じて JSON の `ok`、`error`、詳細項目で表す。
 - 外部サービスへ送る日時や通知本文の表示形式は、Discord、Google Calendar、Notion へ送るデータの組み立て処理で決まる。
+
+## Discord のシリーズ設定
+
+`/event-settings` は操作権限のある本人だけに表示する。Google の選出台帳から25件ずつ表示し、Discord 登録を停止したシリーズも選べる。同名の場合は次回日時と短い識別子で区別する。
+
+詳細で公開範囲・Discord 登録・作成通知・リマインダーを変更する。通知先は2つのチャンネルメニューで別々に指定し、当日の時刻は日本時間の24択から選ぶ。内部公開・Discord 停止・初期化には確認とキャンセルがある。初回の反映が終わっていないときは保存せず、再操作を案内する。保存済みで Discord との対応が未確認なら、保存直後も詳細を開き直したときも「照合待ち」と表示する。[操作と移行手順](../README.md#45-繰り返し予定の設定)を参照。
 
 ## 専用カレンダー
 

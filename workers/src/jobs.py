@@ -7,7 +7,9 @@ from hashlib import sha256
 from typing import Any, cast
 
 from workers import fetch as _runtime_fetch
-from event_notifications import event_notification_channel
+from discord_calendar_data import CALENDAR_TIMEZONE
+from event_notifications import reminder_channel
+from event_settings import SeriesRule, SettingsError, discord_series, settings_enabled, settings_scope
 from state import JobStateWriteError
 
 
@@ -28,7 +30,7 @@ async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
         return await _runtime_fetch(url, opts)
 
 """
-定期ジョブ群（QA通知 / 前日リマインド / Notion cleanup）を提供するモジュール。
+定期ジョブ群（QA通知 / 前日・当日リマインド / Notion cleanup）を提供するモジュール。
 - 失敗してもジョブ全体を停止しないよう、エラーは集計して返す
 - KV キャッシュで重複通知や初回通知スパイクを抑制する
 """
@@ -425,12 +427,22 @@ def _discord_event_url(env, event_id: str):
 
 
 def _reminder_window_minutes(env) -> int:
-    """前日リマインドの通知ウィンドウ幅を返す。"""
+    """リマインドの通知ウィンドウ幅を返す。"""
     raw = str(getattr(env, "REMINDER_WINDOW_MINUTES", "15") or "15")
     try:
         return max(1, int(raw))
     except Exception:
         return 15
+
+
+def _reminder_due(rule: SeriesRule, now: datetime, start: datetime, window: timedelta) -> bool:
+    if not rule.options.same_day:
+        # 前日指定は既存の開始24時間前までの窓を保つ。
+        return now + timedelta(days=1) <= start < now + timedelta(days=1) + window
+    target = start.astimezone(CALENDAR_TIMEZONE).replace(hour=rule.options.hour, minute=0, second=0, microsecond=0)
+    if not rule.all_day and now >= start:
+        return False
+    return target <= now < target + window
 
 
 async def _run_reminder_events(
@@ -442,11 +454,9 @@ async def _run_reminder_events(
     return_detail: bool = False,
     send_message: Any | None = None,
 ):
-    """取得済みDiscordイベントへ前日判定と重複抑止を適用する。"""
-    channel_id = str(getattr(env, "REMINDER_CHANNEL_ID", "") or "").strip()
-    meeting_channel_id = _env_text(env, "REGULAR_MEETING_CHANNEL_ID")
-    role_id = str(getattr(env, "REMINDER_ROLE_ID", "") or "").strip()
-    if not (channel_id or meeting_channel_id) or not role_id:
+    """Discordに存在する予定だけを通知し、繰り返しは開催回単位で重複を防ぐ。"""
+    role_id = _env_text(env, "REMINDER_ROLE_ID")
+    if not (_env_text(env, "REMINDER_CHANNEL_ID") or settings_enabled(env)) or not role_id:
         if return_detail:
             return {
                 "ok": True,
@@ -462,9 +472,13 @@ async def _run_reminder_events(
         now_utc = now_utc.replace(tzinfo=timezone.utc)
     else:
         now_utc = now_utc.astimezone(timezone.utc)
-    window_start = now_utc + timedelta(hours=24) # 今から24時間後
-    # そこからさらに window_minutes 分後
-    window_end = window_start + timedelta(minutes=window_minutes)
+    window = timedelta(minutes=window_minutes)
+    selected, rules = {}, {}
+    if settings_enabled(env):
+        try:
+            selected, _, rules = await discord_series(env, state)
+        except SettingsError as exc:
+            return {"ok": False, "error": str(exc)} if return_detail else False
 
     # 通知済みイベントIDのキャッシュ
     cache = await state.get_json("reminder_cache", {}) if state.enabled() else {}
@@ -485,23 +499,21 @@ async def _run_reminder_events(
             start_dt = start_dt.replace(tzinfo=timezone.utc)
         else:
             start_dt = start_dt.astimezone(timezone.utc)
-        # 今からちょうど24時間後から、さらに window_minutes 分の範囲に始まるイベントのみ
-        if not (window_start <= start_dt < window_end):
+        rule = rules.get(event_id, SeriesRule())
+        channel_id = reminder_channel(env, rule.options)
+        if not channel_id or not _reminder_due(rule, now_utc, start_dt, window):
             continue
-        # すでに通知済みならスキップ
-        if event_id in cache:
-            continue
-
-        channel_id = event_notification_channel(env, event, "REMINDER_CHANNEL_ID")
-        if not channel_id:
+        cache_key = f"google:{settings_scope(env)}:{selected[event_id]}" if event_id in selected else event_id
+        if cache_key in cache or event_id in cache:
             continue
         event_url = _discord_event_url(env, event_id) or ""
         event_name = str((event or {}).get("name") or "(タイトルなし)").strip() or "(タイトルなし)"
         location = _event_location(event) or "(場所未設定)"
         start_text = _format_japanese_datetime(start_dt) or str((event or {}).get("scheduled_start_time") or "")
+        day = "本日" if rule.options.same_day else "明日"
         msg = (
             f"<@&{role_id}>\n"
-            "🔔 明日開催のイベントがあります\n"
+            f"🔔 {day}開催のイベントがあります\n"
             f"イベント名: {event_name}\n"
             f"開始日時: {start_text}\n"
             f"場所: {location}\n"
@@ -522,7 +534,7 @@ async def _run_reminder_events(
         )
         # 読み取り
         if sent:
-            cache[event_id] = now_utc.isoformat()
+            cache[cache_key] = now_utc.isoformat()
             cache_changed = True
         else:
             had_error = True
@@ -543,15 +555,9 @@ async def _run_reminder_events(
 
 
 async def run_day_before_reminder_job(env, state, return_detail: bool = False):
-    """
-    前日リマインド。
-    今から24時間後から window_minutes の範囲に入るイベントのみ通知し、
-    通知済みIDを reminder_cache に保存して重複送信を防ぐ。
-    """
-    channel_id = str(getattr(env, "REMINDER_CHANNEL_ID", "") or "").strip()
-    meeting_channel_id = _env_text(env, "REGULAR_MEETING_CHANNEL_ID")
-    role_id = str(getattr(env, "REMINDER_ROLE_ID", "") or "").strip()
-    if not (channel_id or meeting_channel_id) or not role_id:
+    """前日または当日指定の通知。共通チャンネル未設定でも個別指定を利用する。"""
+    role_id = _env_text(env, "REMINDER_ROLE_ID")
+    if not (_env_text(env, "REMINDER_CHANNEL_ID") or settings_enabled(env)) or not role_id:
         if return_detail:
             return {
                 "ok": True,

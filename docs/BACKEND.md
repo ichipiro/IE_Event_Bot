@@ -32,7 +32,10 @@ StateStore
 | `workers/src/google_event_content.py` | 往復同期の内容比較 |
 | `workers/src/google_auth.py` | Google アクセストークンの優先順位、取得、KV キャッシュ |
 | `workers/src/google_watch.py` | Google Calendar watch の登録・更新・期限確認 |
-| `workers/src/jobs.py` | Q&A 通知、前日リマインド、Notion クリーンアップ |
+| `workers/src/jobs.py` | Q&A 通知、前日・当日リマインダー、Notion クリーンアップ |
+| `workers/src/event_settings.py` | シリーズ設定の検証、版管理、開催回と Discord 予定の照合 |
+| `workers/src/discord_event_settings.py` | `/event-settings` の操作権限、一覧・詳細・確認画面 |
+| `workers/src/external_events.py` | 外部公開の開始年判定、外部 DB 整理候補の読み取り |
 | `workers/src/notion_calendar_data.py` | Notion の内部・外部公開イベント DB から月表示を取得 |
 | `workers/src/health_checks.py` | Notion、Discord、Google の疎通診断 |
 | `workers/src/state.py` | 状態ストアの抽象化 |
@@ -56,6 +59,8 @@ StateStore
 - `POST /admin/google-token`
 - `POST /admin/gcal/watch/ensure`
 - `POST /admin/discord/calendar/register`（本番 Worker）
+- `POST /admin/discord/event-settings/register`（本番 Worker）
+- `POST /admin/external-events/preview?through_year=2025`（通常 Worker の設定では2026年を残す）
 - `POST /admin/history-backfill`（単発取り込み時のみ有効）
 - `GET /admin/migration-status`
 - `GET|POST /jobs/qa-check`
@@ -77,6 +82,10 @@ StateStore
 | `502` | Discord API への通信・登録失敗、または応答が不正 |
 | `503` | Worker の登録用設定が未設定または不正 |
 | `504` | Discord API の呼び出しがタイムアウト |
+
+`POST /admin/discord/event-settings/register` は同じ認可と登録先で `/event-settings` だけを登録・更新する。成功応答の `command` は `event-settings`。機能が無効なら `503 event_settings_disabled` を返す。
+
+外部 DB の整理候補は `POST /admin/external-events/preview` に `through_year` だけを1回指定して確認する。指定可能な年は `2025` / `2026` で、`EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR` があればその年を上限とする。上限超過（`through_year_exceeds_cutoff`）などの引数不正は `400`、除外年・DB の設定不備は `503`、照会失敗や別 DB の行が混入した場合は部分結果を返さず `502`。日付不明の行は `invalid_dates` に分ける。[確認手順](../README.md#46-外部公開用-db-の整理候補を確認する)を参照。以下の履歴取り込みとは別で、適用 API はない。
 
 ### 終了済みイベントの単発取り込み
 
@@ -133,6 +142,21 @@ Google は取りこぼしを防ぐためカーソルの2分前から取得する
 
 Google・Discord 起点の同期で Notion ページ作成後の `ページID` 書き戻しに失敗した場合は、残件として再試行する。Google 起点では作成済み ID を対応表に残し、Discord 起点ではメッセージ ID で再検索する。既存ページの更新時は、`ページID` が空欄と確認できた場合だけ補完する。
 
+### 繰り返し予定の反映
+
+`GOOGLE_RECURRING_NEXT_ONLY` で選出した回に対し、`EVENT_SETTINGS_ENABLED` が有効なら `recurringEventId` で設定を引く。初回移行・初回保存・公開範囲や Discord 登録の変更時は、Google の差分がなくても対象を再選出する。保存済み設定が読めない場合は公開の既定値で反映せず、Google のカーソルも進めない。
+
+- 内部公開では選出回の外部ページをアーカイブする。掲載除外年はこれとは別に、Google・Discord 双方からの外部ページ作成・更新と公開画面に適用する。判定は日本時間の開始年で、過去行の一括アーカイブはしない。
+- Discord 登録 OFF では対応表・設定・Notion のリンクを照合し、競合時は削除を保留する。取り下げ前後の ID を DO に記録し、古い snapshot や queue からの逆同期と通知を抑止する。Google と内部ページは維持し、内部 DB からの日程変更も受け付ける。
+- 削除結果が不明なまま ON に戻した場合は、対象予定を Discord で再照会する。存在確認できれば再利用し、HTTP 404 なら再作成する。照会失敗や ID の不一致では新規作成せず保留する。
+
+#### 照合エラーの復旧
+
+1. `event_settings_binding_pending` が設定操作で返った場合、選出台帳の `apply_pending` または反映キューに初回反映の残件がある。設定は未保存。同期完了後に `/event-settings` を開き直す。同期側で `google_recurring_queue_pending` が出た場合は、台帳に残件があるのに、同じ選出回がキューにも今回の取得結果にもない。キューを上書きせず Google 反映とカーソル更新を保留するので、KV の反映後に再確認する。長引く場合は `sync:google_apply_queue` の対象 ID と台帳を照合する。
+2. 設定画面に「照合待ち」と表示された場合や、保存後の同期で同じエラーが出た場合は、設定を保存済みなので KV の反映を待つ。対応表の欠落・空・別の開催回だけの記録は未登録の証明にならない。対象 ID が読めるまで Google 反映とカーソル更新、内部 Notion の日時変更、Discord 逆同期とイベント通知を保留する。リマインダーは通常予定を含めて送信しない。内部公開の回を識別できなければ、公開カレンダーも Notion の照会前に停止する。
+3. 長引く場合や `event_settings_registry_invalid` の場合は、対象 Calendar・Guild、`sync:google_recurring` の選出 ID、`map:gcal_discord` の対応と重複、DO の紐付けを確認する。実際の Discord 予定と両 Notion ページの所属・ID を照合し、矛盾があれば復旧対象を特定して承認を得る。編集可能な `メッセージID` だけで対応を推測しない。`event_settings_unavailable` なら KV・DO のバインディング、同期ロックと次回選出の有効化、読み取り障害を確認する。
+4. 正しい対応の復旧後、次の全体同期で `google_apply`・`discord_notion`・有効な場合の `notion_schedule` の成功と残件を確認する。対象の Discord 予定数、外部掲載の有無、通知先を照合する。設定の再保存や初期化、KV・DO の消去で保留を解除しない。
+
 ### Discord単独同期
 
 `/sync/discord-notion` とDiscord単独Cronは、全体同期と同じ `SYNC_COORDINATOR` のglobalロックを取得し、差分適用と結果保存を終えてから解放する。手動HTTPは競合時に `409 sync_in_progress`、ロック取得エラー時に `503 sync_lock_unavailable` を返す。Cronも同期を開始せずエラー結果を返し、実行中の最終結果を上書きしない。明示的なロック無効化とDO binding欠落時の既存動作は維持する。
@@ -143,7 +167,7 @@ Google同期が有効なときの認証欠落と、Notion検索のHTTP失敗・�
 
 作成通知が有効な新規イベントは、通知先をqueueの `notification` に保持する。上限超過や同期失敗で繰り越しても、同期成功後に通知する。通知だけが失敗した場合は `op=notify` として保存し、イベントに新しい変更がなければGoogle・Notionを再適用しない。投稿済みのmessage IDがあれば、そのメッセージへの✅リアクションだけを再試行する。通知操作も通常の処理件数上限に含める。イベントが一覧から消えた場合は既存の削除処理へ切り替え、保留通知を送らない。通知待ちの完了イベントが一覧から消えた場合は、同期先を削除せず保留通知だけを取り除く。
 
-通知先チャンネルの変更・無効化時は、保留通知を別チャンネルへ転送せず失敗として保持する。元の設定を復元すれば再試行できる。投稿結果を取得できない場合やKVの保存失敗・古い値の参照では重複投稿があり得るため、一度だけの配信は保証しない。
+シリーズ設定が有効な場合、作成・日程変更通知の設定版か宛先が現在と違う保留通知は破棄する。別チャンネルへの転送や過去の作成通知の再投稿はしない。同時に発生した予定自体の変更は処理する。設定機能が無効な場合、既定先の変更で送れない従来の保留通知は失敗として保持する。投稿結果を取得できない場合やKVの保存失敗・古い値の参照では重複投稿があり得るため、一度だけの配信は保証しない。
 
 これは複数キーの原子的更新や厳密な一度限りの適用を保証しない。[Workers KVの結果整合性](https://developers.cloudflare.com/kv/concepts/how-kv-works/)による古い値の参照、既存のロックTTLを超える処理の競合は残る。
 
@@ -169,7 +193,7 @@ Google同期が有効なときの認証欠落と、Notion検索のHTTP失敗・�
 - 即時整合性と競合回避が必要な小さな状態は Durable Object に置く。
 - 比較的広い参照用状態、対応表、キュー、キャッシュ、診断結果は Workers KV に置く。
 - Durable Object バインディングがない場合、一部の状態処理は KV へフォールバックする。
-- E2E cleanup manifest は例外であり、Durable Object がない場合はフェイルクローズにする。
+- シリーズ設定と E2E cleanup manifest は Durable Object が必須であり、KV に代替保存しない。
 - `STATE_KV` 自体がない場合、永続状態を使う処理は無効または限定動作になる。
 - 現行構成は Workers KV と Durable Object であり、Cloudflare D1 は使用していない。
 
@@ -284,6 +308,6 @@ Google変更起因Webhook scenario は、専用Calendarにrun marker付きevent�
 `workers/src/e2e/e2e_google_sync_probe.py` は通常 `_run_sync_dispatch` → `run_google_delta_fetch` → `apply_google_events` を接続する。取得後に所有2件へ限定し、通常StateStoreをrun別の6つのKVキーへ向ける。初回上限1件、残件消化・更新・削除は上限2件で、各段階の別HTTP読戻しを必須とする。共有状態の形式と共通同期ロックを使うが、通常Google認証cache・Notion外部DB・Discord通常ポーリングへは接続しない。
 
 
-通常Discord差分同期は `discord_retry_state.py` でsnapshot内の未処理操作とqueueを統合する。指紋には観測内容と残件情報を同時保存し、比較時は両者を分離する。これにより最新snapshotと古い空queueの組合せでも残件を復元する。通知のmessage IDを保持し、矛盾した通知先は拒否する。KVの両キーが古い場合と旧形式の境界は [TESTING.md](TESTING.md) を参照する。
+通常Discord差分同期は `discord_retry_state.py` でsnapshot内の未処理操作とqueueを統合する。指紋には観測内容と残件情報を同時保存し、比較時は両者を分離する。これにより最新snapshotと古い空queueの組合せでも残件を復元する。通知の設定版が違えば新しい版を優先する。同じ版では投稿済みのmessage IDを保持し、矛盾した通知先は拒否する。KVの両キーが古い場合と旧形式の境界は [TESTING.md](TESTING.md) を参照する。
 
 Google→Discordの作成・更新で同期が有効なのにIDを得られない場合は、失敗した予定を通常queueへ保存する。通常dispatchは500となりcursor・最終成功時刻を進めない。専用Google E2EはNotion更新後のDiscord失敗をcallbackで固定注入し、次のHTTPでは保存queueだけを同じIDへ適用して回復を確認する。

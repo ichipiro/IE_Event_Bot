@@ -160,7 +160,22 @@ class Default(WorkerEntrypoint):
             status_payload = await self._migration_status(state, include_checks=include_checks)
             return _json_response(status_payload, status=200)
 
-        if path == "/admin/discord/calendar/register":
+        if path == "/admin/external-events/preview":
+            if not self._authorized(request):
+                return Response("unauthorized", status=401)
+            if method != "POST":
+                return _json_response({"ok": False, "error": "method_not_allowed"}, status=405)
+            from external_events import preview_external_events
+
+            query = parse_qs(parsed_url.query, keep_blank_values=True)
+            values = query.get("through_year", [])
+            year = values[0] if len(query) == len(values) == 1 else ""
+            result, status = await preview_external_events(self.env, year)
+            return Response(json.dumps(result), status=status, headers={
+                "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+            })
+
+        if path in ("/admin/discord/calendar/register", "/admin/discord/event-settings/register"):
             if not self._authorized(request):
                 return Response("unauthorized", status=401)
             if method != "POST":
@@ -168,7 +183,12 @@ class Default(WorkerEntrypoint):
 
             from discord_calendar_registration import register_calendar_command
 
-            result, status = await register_calendar_command(self.env)
+            if path == "/admin/discord/event-settings/register":
+                if not _bool_env(getattr(self.env, "EVENT_SETTINGS_ENABLED", None)):
+                    return _json_response({"ok": False, "error": "event_settings_disabled"}, status=503)
+                result, status = await register_calendar_command(self.env, settings=True)
+            else:
+                result, status = await register_calendar_command(self.env)
             return _json_response(result, status=status)
 
         # Google Calendar webhook 通知の受信口
@@ -210,7 +230,7 @@ class Default(WorkerEntrypoint):
             payload = await _save_job_result(state, "job_qa_check", {"mode": "native", **detail})
             return _json_response(payload, status=200 if payload.get("ok") else 500)
         
-        # 前日リマインドジョブを実行
+        # 前日・当日リマインドジョブを実行
         if path == "/jobs/reminder":
             if not self._authorized(request):
                 return Response("unauthorized", status=401)
@@ -232,7 +252,7 @@ class Default(WorkerEntrypoint):
         手順:
         1) 同期ディスパッチ
         2) QA通知
-        3) 前日リマインド
+        3) 前日・当日リマインド
         4) クリーンアップ
         """
         if path == "/jobs/run-all":
@@ -306,7 +326,7 @@ class Default(WorkerEntrypoint):
         )
         # Q&A 通知ジョブを走らせるかどうか
         run_qa = _bool_env(getattr(self.env, "CRON_ENABLE_QA", "true"), default=True)
-        # 前日リマインドジョブを走らせるかどうか
+        # 前日・当日リマインドジョブを走らせるかどうか
         run_reminder = _bool_env(
             getattr(self.env, "CRON_ENABLE_REMINDER", "true"),
             default=True,
@@ -603,6 +623,8 @@ class Default(WorkerEntrypoint):
                     apply_options["delta_cursor"] = google_result.get("next_updated_min")
                 if recurring_state is not None:
                     apply_options["recurring_selection"] = set(google_result["recurring_selected_ids"])
+                    if google_applier is None and _bool_env(getattr(run_env, "EVENT_SETTINGS_ENABLED", None)):
+                        apply_options["recurring_entries"] = recurring_state["series"]
                 if notion_schedule is not None and notion_schedule.confirmed_events:
                     apply_options["confirmed_events"] = notion_schedule.confirmed_events
                 apply_result = await selected_applier(

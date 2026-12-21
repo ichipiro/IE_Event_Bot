@@ -9,12 +9,12 @@ from urllib.parse import quote
 from workers import fetch as _runtime_fetch
 
 from discord_retry_state import merge_retry_ops, snapshot_with_pending, split_snapshot
-from event_names import is_regular_meeting
-from event_notifications import event_notification_channel
+from event_notifications import creation_channel
+from event_settings import EventOptions, SeriesRule, SettingsError, discord_series, settings_enabled
+from external_events import publication_allowed
 from google_auth import get_google_access_token
 from google_apply_sync import _parse_google_event_times, page_id_to_fill
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
-from google_recurring import RECURRING_STATE_KEY
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
 from notion_schedule_store import (
     NotionScheduleError, read_schedule_baseline, schedule_confirmed_date, schedule_notice_key,
@@ -232,27 +232,6 @@ def _recurring_next_only(env) -> bool:
     return _env_text(env, "GOOGLE_RECURRING_NEXT_ONLY").lower() in ("1", "true", "yes", "on")
 
 
-async def _google_recurring_sources(env, state) -> tuple[dict[str, str], dict[str, str]]:
-    """現在のCalendarの選出中回と既存対応表をDiscord IDで引く。"""
-    if not _recurring_next_only(env) or not state.enabled():
-        return {}, {}
-    registry = await state.get_json(RECURRING_STATE_KEY, {})
-    if (not isinstance(registry, dict) or registry.get("version") != 1
-            or registry.get("calendar_id") != _env_text(env, "GOOGLE_CALENDAR_ID")
-            or not isinstance(registry.get("series"), dict)):
-        return {}, {}
-    mapping = await state.get_gcal_discord_map()
-    selected = {}
-    for series in registry["series"].values():
-        google_id = str(series.get("selected_id") or "") if isinstance(series, dict) else ""
-        discord_id = str(mapping.get(google_id) or "") if google_id else ""
-        if discord_id:
-            selected[discord_id] = google_id
-    known = {str(discord_id): str(google_id) for google_id, discord_id in mapping.items()
-             if google_id and discord_id}
-    return selected, known
-
-
 def _notion_date_sync_enabled(env) -> bool:
     return _env_text(env, "NOTION_SCHEDULE_REQUESTS_ENABLED").lower() in ("1", "true", "yes", "on")
 
@@ -382,8 +361,9 @@ def _validate_notice(delivery, *, followup: bool = False) -> None:
             raise RuntimeError("discord_notification_state_invalid")
     elif delivery.get("kind") == "rescheduled":
         raise RuntimeError("discord_notification_state_invalid")
-    if "revision" in delivery and (type(delivery["revision"]) is not int or delivery["revision"] < 0):
-        raise RuntimeError("discord_notification_state_invalid")
+    for key in ("revision", "settings_revision"):
+        if key in delivery and (type(delivery[key]) is not int or delivery[key] < 0):
+            raise RuntimeError("discord_notification_state_invalid")
     if "following" in delivery:
         following = delivery["following"]
         if followup or not isinstance(following, list) or len(following) > 1:
@@ -735,42 +715,6 @@ async def _notion_archive_page(env, page_id: str):
     return int(response.status) in (200, 201)
 
 
-async def _archive_meeting_pages(
-    env, db_id: str, prop_name: str, event_id: str, archived_ids: set[str],
-) -> bool:
-    """対応IDが一致する外部ページだけを公開から取り下げる。"""
-    body: dict[str, Any] = {"filter": {
-        "property": prop_name, "rich_text": {"equals": event_id},
-    }}
-    page_ids = set()
-    while True:
-        response = await fetch(
-            f"https://api.notion.com/v1/databases/{db_id}/query",
-            {"method": "POST", "headers": _notion_headers(env),
-             "body": json.dumps(body, ensure_ascii=False)},
-        )
-        if int(response.status) != 200:
-            raise RuntimeError("notion_meeting_query_failed")
-        data = json.loads(await response.text() or "{}")
-        if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
-                or any(not isinstance(page, dict) or not isinstance(page.get("id"), str)
-                       or not page["id"].strip() for page in data["results"])):
-            raise RuntimeError("notion_meeting_query_invalid")
-        page_ids.update(page["id"] for page in data["results"])
-        if not data.get("has_more"):
-            break
-        cursor = data.get("next_cursor")
-        if not isinstance(cursor, str) or not cursor.strip() or cursor == body.get("start_cursor"):
-            raise RuntimeError("notion_meeting_query_invalid")
-        body["start_cursor"] = cursor
-    # 検索中の結果集合を変えず、別の対応IDでも同じページを二重に取り下げない。
-    for page_id in sorted(page_ids - archived_ids):
-        if not await _notion_archive_page(env, page_id):
-            return False
-        archived_ids.add(page_id)
-    return True
-
-
 def _discord_event_url(env, event_id: str):
     """
     Discordイベントの公開URLを組み立てる。
@@ -811,15 +755,8 @@ def _build_event_created_message(env, event: dict, *, rescheduled: bool = False)
     return "\n".join(lines)
 
 
-def _is_creation_channel(env, channel_id: str | None) -> bool:
-    return bool(channel_id) and channel_id in (
-        _env_text(env, "EVENT_CREATE_CHANNEL_ID"),
-        _env_text(env, "REGULAR_MEETING_CHANNEL_ID"),
-    )
-
-
 async def _notify_discord_event_created(
-    env, event: dict, *, delivery: dict | None = None,
+    env, event: dict, *, delivery: dict | None = None, options: EventOptions = EventOptions(),
     send_message=None, add_reaction=None,
 ) -> bool:
     """イベントの作成・日程変更を Discord へ通知する。"""
@@ -828,13 +765,8 @@ async def _notify_discord_event_created(
     if rescheduled and message_id:
         # 旧版で投稿済みの変更通知に、参加リアクションを追加する再試行は不要。
         return True
-    channel_id = event_notification_channel(env, event, "EVENT_CREATE_CHANNEL_ID")
-    if delivery is not None:
-        channel_id = delivery.get("channel_id")
-        # 名称変更後も元の通知先へ再試行し、設定から外れたチャンネルへは送らない。
-        if not _is_creation_channel(env, channel_id):
-            return False
-    if not channel_id:
+    channel_id = creation_channel(env, options)
+    if not channel_id or (delivery is not None and delivery.get("channel_id") != channel_id):
         return False
     react = add_reaction or _discord_add_reaction
     if message_id:
@@ -1035,20 +967,12 @@ async def _sync_discord_event_upsert(
     if not event_id:
         return True
     name = str((event or {}).get("name") or "(タイトルなし)")
-    meeting = is_regular_meeting(name)
     internal_db = _env_text(env, "NOTION_EVENT_INTERNAL_ID", "")
     external_db = _env_text(env, "NOTION_EVENT_ID", "")
-    archived_ids: set[str] = set()
-    if meeting and external_db:
-        if require_new_internal_page or expected_internal_page_id is not None:
-            return False
-        # 内部DBやGoogleの障害で、既に特定できる公開ページの取り下げを止めない。
-        if internal_db.replace("-", "").lower() == external_db.replace("-", "").lower():
-            raise RuntimeError("notion_meeting_database_conflict")
-        prop_message_id = _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID")
-        if not await _archive_meeting_pages(env, external_db, prop_message_id, event_id, archived_ids):
-            return False
-    if not meeting and _google_sync_enabled(env) and not google_token:
+    if external_db and (require_new_internal_page or expected_internal_page_id is not None
+                        or internal_db.replace("-", "").lower() == external_db.replace("-", "").lower()):
+        return False
+    if _google_sync_enabled(env) and not google_token:
         return False
     description = str((event or {}).get("description") or "(本文なし)")
     creator_id = str((event or {}).get("creator_id") or "不明")
@@ -1072,7 +996,9 @@ async def _sync_discord_event_upsert(
             return False
     else:
         internal_page = await _notion_query_by_message_id(env, internal_db, event_id) if internal_db else None
-    external_page = await _notion_query_by_message_id(env, external_db, event_id) if external_db and not meeting else None
+    if not publication_allowed(env, start_dt):
+        external_db = ""
+    external_page = await _notion_query_by_message_id(env, external_db, event_id) if external_db else None
     # 所有済みpage限定の更新では、検索失敗を新規作成へ切り替えない。
     if expected_internal_page_id is not None and (
         not internal_page or internal_page.get("id") != expected_internal_page_id
@@ -1083,11 +1009,6 @@ async def _sync_discord_event_upsert(
         await _pending_notion_edit(env, internal_page, google_event_id, event)
         if internal_page and google_event_id else None
     )
-    if meeting and external_db and google_event_id:
-        if not await _archive_meeting_pages(env, external_db, prop_google_id, google_event_id, archived_ids):
-            return False
-    if _google_sync_enabled(env) and not google_token:
-        return False
 
     # Google 同期（有効時）: 既存IDがあれば更新、なければ作成
     if _google_sync_enabled(env) and google_token:
@@ -1159,7 +1080,7 @@ async def _sync_discord_event_upsert(
             if not created_id:
                 return False
 
-    if external_db and not meeting:
+    if external_db:
         if external_page:
             ok = await _notion_update_event(
                 env,
@@ -1288,7 +1209,19 @@ async def _apply_discord_event_diff(
 
     creation_notices: dict = {}
     previous_snapshot, snapshot_ops = split_snapshot(previous_snapshot, creation_notices=creation_notices)
-    selected_google, known_google = await _google_recurring_sources(env, state)
+    try:
+        selected_google, known_google, rules = await discord_series(env, state)
+    except SettingsError as exc:
+        return {"ok": False, "error": str(exc), "processed_changes": 0}
+    # 取り下げ済みのIDは、古いsnapshotや再試行キューからの逆同期にも使わない。
+    withdrawn = {eid for eid, rule in rules.items() if not rule.options.discord}
+    for eid in withdrawn:
+        current_events.pop(eid, None)
+        if eid in current_snapshot:
+            # 削除失敗後に登録を再開しても、残った同一予定を新規扱いしない。
+            previous_snapshot[eid] = current_snapshot[eid]
+        else:
+            previous_snapshot.pop(eid, None)
 
     had_error = False
     errors = []
@@ -1326,7 +1259,10 @@ async def _apply_discord_event_diff(
         if isinstance(raw_queue, list):
             queued_ops = raw_queue
 
-    queued_ops = merge_retry_ops(snapshot_ops, queued_ops)
+    queued_ops = merge_retry_ops(
+        [op for op in snapshot_ops if op["id"] not in withdrawn],
+        [op for op in queued_ops if isinstance(op, dict) and op.get("id") not in withdrawn],
+    )
 
     # 変更対象IDを重複なくまとめる
     merged_ids = []
@@ -1351,7 +1287,7 @@ async def _apply_discord_event_diff(
 
     try:
         notion_sources = await _notion_notice_sources(env, state, current_events, previous_snapshot, selected_google)
-    except NotionScheduleError as exc:
+    except (NotionScheduleError, SettingsError) as exc:
         # 通知判定に必要な対応表が不正なら、queueとsnapshotを維持する。
         error = str(exc)
         return {
@@ -1370,28 +1306,40 @@ async def _apply_discord_event_diff(
                 and not _should_treat_missing_event_as_delete(previous_snapshot.get(event_id))):
             # 完了イベントは一覧から消えても同期先を削除せず、保留通知だけを破棄する。
             continue
-        op = {"op": op_type, "id": event_id}
+        op: dict[str, Any] = {"op": op_type, "id": event_id}
         if op_type == "upsert":
-            notification = queued.get("notification")
-            channel_id = event_notification_channel(env, current_events[event_id], "EVENT_CREATE_CHANNEL_ID")
-            if notification is None and event_id in created_ids and channel_id:
+            notification: dict[str, Any] | None = queued.get("notification")
+            if notification is not None:
+                _validate_notice(notification)
+            rule = rules.get(event_id, SeriesRule())
+            channel_id = creation_channel(env, rule.options)
+            # 旧専用チャンネルの残件も、廃止した宛先や別チャンネルへ再送しない。
+            obsolete = notification is not None and (
+                notification.get("settings_revision", 0) != rule.notice_revision
+                or (settings_enabled(env) and notification["channel_id"] != channel_id)
+            )
+            if obsolete:
+                notification = None
+            if notification is None and not obsolete and event_id in created_ids and channel_id:
                 notification = {"channel_id": channel_id}
-            if event_id in selected_google or event_id in notion_sources:
-                original = creation_notices.get(event_id)
-                if original and _is_creation_channel(env, original["channel_id"]):
-                    channel_id = original["channel_id"]
+            if channel_id and (event_id in selected_google or event_id in notion_sources):
                 notification = _queue_schedule_notice(
                     notification, current_events[event_id], previous_snapshot.get(event_id), channel_id,
                 )
             if notification is not None:
                 _validate_notice(notification)
+                if rule.notice_revision:
+                    notification["settings_revision"] = rule.notice_revision
+                    for following in notification.get("following", []):
+                        following["settings_revision"] = rule.notice_revision
                 op["notification"] = dict(notification)
             if queued.get("op") == "notify":
-                if notification is None:
+                if notification is None and not obsolete:
                     raise RuntimeError("discord_notification_state_invalid")
-                # 通知だけの再試行では成功済みの外部同期を繰り返さない。
-                # その間にイベントが変わった場合は更新を先に反映する。
+                # 廃止した通知は捨てるが、同時に発生したイベント変更は反映する。
                 if event_id not in changed_ids:
+                    if notification is None:
+                        continue
                     op["op"] = "notify"
             if event_id in notion_sources:
                 # Googleから反映済みなので、件数上限後の再開でも逆upsertしない。
@@ -1445,13 +1393,10 @@ async def _apply_discord_event_diff(
                 original = creation_notices.get(event_id)
                 is_rescheduled = delivery.get("kind") == "rescheduled"
                 if (is_rescheduled and not delivery.get("reply_to")
-                        and original and _is_creation_channel(env, original["channel_id"])):
-                    if delivery["channel_id"] == original["channel_id"]:
-                        # 投稿失敗後も、再試行に同じ返信先を使う。
-                        delivery["reply_to"] = original["message_id"]
-                    else:
-                        delivery = {**delivery, "channel_id": original["channel_id"], "reply_to": original["message_id"]}
-                notified = await notify(env, event, delivery=delivery)
+                        and original and delivery["channel_id"] == original["channel_id"]):
+                    delivery["reply_to"] = original["message_id"]
+                notify_options = {"options": rules[event_id].options} if event_id in rules and not notify_runner else {}
+                notified = await notify(env, event, delivery=delivery, **notify_options)
                 original_id = delivery.get("reply_to" if is_rescheduled else "message_id")
                 if original_id:
                     creation_notices.setdefault(event_id, {"channel_id": delivery["channel_id"], "message_id": original_id})
@@ -1462,7 +1407,7 @@ async def _apply_discord_event_diff(
                 elif following := delivery.get("following"):
                     next_notice = following[0]
                     original = creation_notices.get(event_id)
-                    if original and _is_creation_channel(env, original["channel_id"]):
+                    if original and original["channel_id"] == next_notice["channel_id"]:
                         next_notice = {**next_notice, "channel_id": original["channel_id"], "reply_to": original["message_id"]}
                     retry_ops.append({**op, "op": "notify", "notification": next_notice})
         # 削除

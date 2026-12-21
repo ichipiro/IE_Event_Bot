@@ -12,7 +12,7 @@
 | --- | --- |
 | `GET /health` | 公開 |
 | `POST /gcal/webhook` | `X-Goog-Channel-Token` |
-| `POST /discord/interactions` | Discord の Ed25519 署名と署名時刻。カレンダーは設定済みサーバーの利用者に限定 |
+| `POST /discord/interactions` | Discord の Ed25519 署名と署名時刻、設定済みサーバー。`/event-settings` は管理者または指定ロールに限定 |
 | `GET /calendar` | 設定した HTTPS オリジンで外部公開用 Notion の予定を表示 |
 | Activity の `GET /activity` | Discord API で起動中のインスタンスと対象サーバーを照合 |
 | `/sync/*`、`/gcal/sync` | `_authorized()` |
@@ -30,9 +30,13 @@ watch 状態には Secret の生値ではなく SHA-256 fingerprint だけを保
 
 Google watch API のエラー時は、外部応答本文を管理 API 応答や `last_result` へ流さず、HTTP status から作る内部エラーコードだけを返す。これにより、外部サービスが channel token をエラー本文へ反映した場合も保存・再応答しない。
 
-`/discord/interactions` は設定したアプリの公開鍵で、署名時刻と受信本文の組を検証する。設定したサーバーからの `/calendar` には Notion の内部イベント DB の予定を返す。定例会を含むカレンダーは操作した本人に表示し、ボタンとメニューも同じ利用者の操作に限定する。返信用の Interaction token はそのリクエストの返信に使う。
+`/discord/interactions` は設定したアプリの公開鍵で、署名時刻と受信本文の組を検証する。設定したサーバーからの `/calendar` には Notion の内部イベント DB の予定を返す。カレンダーの個人向け応答は操作した本人に表示し、ボタンとメニューも同じ利用者の操作に限定する。返信用の Interaction token はそのリクエストの返信に使う。
 
-専用画面は認証なしで閲覧できる。Worker は `NOTION_EVENT_ID` に属する公開行のうち、有効な日程がある通常の予定から件名・日時・場所を表示する。内部データベースと同じ ID を設定した場合は公開を無効にする。
+`/event-settings` は既定のコマンド権限を管理者（`8`）とし、Worker でも毎回アプリとサーバーを照合し、管理者または `EVENT_SETTINGS_ROLE_IDS` のいずれかの ID と完全一致するロールの保有者だけを許可する。リストが空または不正なら管理者だけに限定し、変数がない場合のみ単一の旧 `EVENT_SETTINGS_ROLE_ID` を参照する。操作は本人の ephemeral メッセージに限定する。指定ロールには Discord 側でも個別にコマンド利用を許可する。通知先は同じサーバーのテキスト・アナウンスチャンネルを選び、投稿先の閲覧範囲を運用者が確認する。内部公開にしても Discord 登録・通知は独立している。
+
+`GET /calendar` は認証なしで閲覧できる。外部 DB に属する有効な行から件名・日時・場所だけを表示し、内部 DB または手動テスト用 DB と同じ ID なら公開を無効にする。件名では除外しない。期間外の予定や、内部公開に変更した選出回は非表示とし、旧形式の行も `メッセージID` で照合する。必要な設定を取得できないときは公開画面の読み取りを止める。公開設定は Notion 自体の共有権限を変更しない。
+
+`POST /admin/external-events/preview` は通常の管理用 Bearer を必須とし、外部 DB の所属を検証する。件名は返さず、ページ ID と開始日時を含む応答は `no-store` とする。結果を公開ログや共有チャンネルに貼らない。
 
 Activity の `/` は起動情報が揃っているときに Discord との接続を初期化する HTML を返す。予定は、`/activity` が Discord Activity Instance API を Bot トークンで呼び、起動中のインスタンス、アプリ、対象サーバー、チャンネルを照合した後に取得する。照合できない場合は `401` を返す。予定の応答はキャッシュを無効にする。照合はインスタンス単位なので、同じ有効なインスタンス ID を提示したリクエストには同じ結果が適用される。[Discord のインスタンス照会](https://docs.discord.com/developers/activities/development-guides/multiplayer-experience#using-the-activity-instance-api)
 

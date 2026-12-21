@@ -62,11 +62,18 @@ bash -n tools/configure_github_e2e_environment.sh
 node --test tools/run_calendar_browser_e2e.mjs
 ```
 
-ローカル HTTPS Worker にテスト用の署名を付けた Discord のコマンド要求を送る。通常チャンネルと定例会チャンネルのどちらでも、内部イベント DB の日別予定と定例会が実行者に表示されることを確認する。公開画面では匿名で日付を選び、外部公開用 DB の予定だけが表示されることも確認する。Activity では Discord のフレームを代替し、コマンドからの直接起動、対象サーバーのインスタンスを照合した後の予定取得、チャンネルごとの指定月、日付選択、月移動、照合できないリクエストの拒否を確認する。Discord と Notion の API にはテスト用の応答を使う。
+ローカル HTTPS Worker にテスト用の署名を付けた Discord のコマンド要求を送る。異なるチャンネルから内部イベント DB の日別予定を確認し、同じ公開リンクを開く。公開画面では外部 DB の「定例会」も表示し、内部・手動テスト用 DB の予定を表示しないことを確認する。`/event-settings` は管理者権限のない試験用ロールで操作する。試験専用の `/test/series` でローカル KV に用意したシリーズを選び、作成通知の停止をローカル DO に保存する。保存直後と再読込後の両方で「照合待ち」を確認する。Activity では Discord のフレームを代替し、コマンドからの直接起動、対象サーバーのインスタンスを照合した後の予定取得、チャンネルごとの指定月、日付選択、月移動、照合できないリクエストの拒否を確認する。Discord と Notion の API にはテスト用の応答を使う。
 
 実環境の専用画面は、E2E Worker に E2E 用の外部公開データベースと配信先を設定し、ブラウザーから開く。Discord からの導線も確認する場合は、E2E 用 Discord アプリにコマンドを登録する。[Discord のコマンド登録](../README.md#42-discord-のカレンダー表示)・[専用画面の設定](../README.md#43-カレンダーの専用画面)
 
 実環境の Activity は、E2E 用 Discord アプリの Activity 設定と URL Mapping を適用後、E2E サーバー内で起動する。`wrangler.e2e.jsonc` の `NOTION_DISCORD_CALENDAR_ID` が `/calendar` と Activity の手動テスト用 DB を指定する。`deploy-and-register-calendar` は E2E Worker の Notion インテグレーションでその DB を読み取ってから Discord の登録を行う。[Discord Activity の設定](../README.md#44-discord-activity-のカレンダー)
+
+## シリーズ設定と外部 DB 整理のローカル検証
+
+- `tests/test_discord_calendar_interactions.py`、`tests/test_discord_calendar_registration.py`：署名、管理者と各指定ロールの権限、ロール剥奪後の拒否、本人限定操作、設定版の競合、同期中の保存拒否、コマンド登録。
+- `tests/test_event_settings.py`：Google 差分がないときの再反映、Discord 取り下げと再開、削除結果が不明な場合の再照会、台帳・対応表の破損や競合。初回反映の繰り越し・登録失敗時の設定保存拒否、キュー未到着時の上書きとカーソル更新の防止、復旧後の登録、次回選出とシリーズ取消も確認する。登録見送り後の再開、対応表が欠落・空・別開催回のみの場合の反映保留、復旧後の日時変更と逆同期抑止も対象とする。
+- `tests/test_discord_notification_retry.py`、`tests/test_meeting_reminders.py`：古い設定の通知抑止、個別宛先、前日・当日の通知窓、開催回単位の重複抑止、照合待ち中に既定先へ送らないこと。
+- `tests/test_external_events.py`：外部 DB だけのプレビュー、設定年を超える指定の拒否、2026年元日午前零時（日本時間）からの公開、両同期経路の掲載制限、内部公開の旧形式行が未照合の間の公開画面停止。実 DB の候補件数や整理結果は検証しない。
 
 ## 2026-11-09の同期・CI回帰
 
@@ -144,7 +151,7 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 | `deploy-and-qa-normal-smoke` | 空の専用Q&A DBに3件を作り、通常HTTPハンドラによる全件取得・採番・共有cache・通知・重複抑止と回収を検証する |
 | `deploy-and-reminder-normal-smoke` | 空の専用Guildへ4予定を作成し、通常HTTPハンドラの全件取得・2件選別・共有KV・通知・別HTTP重複抑止を検証して回収する |
 | `deploy-and-reminder-smoke` | 専用 Worker を deploy し、所有 Scheduled Event の前日通知と重複抑止を検証後、Discord event と message を cleanup する |
-| `deploy-and-schedule-features-smoke` | 専用 Worker で定例会の通知先と公開除外、繰り返し予定の翌日切り替え、既存 Notion 行の初回同期、単発・繰り返し予定の「日時」の直接編集と競合を検証し、所有資源を回収する |
+| `deploy-and-schedule-features-smoke` | 専用 Worker でシリーズ別の通知先と内部公開、繰り返し予定の翌日切り替え、既存 Notion 行の初回同期、単発・繰り返し予定の「日時」の直接編集と競合を検証し、所有資源を回収する |
 | `deploy-and-schedule-features-recovery` | 回収が残った日程変更シナリオの run ID と所有状態を照合し、専用 Worker から該当 run の資源を回収する |
 | `deploy-and-notion-cleanup-normal-smoke` | 通常HTTPハンドラで専用DB全件取得・期限判定・共有KV・別HTTPのinterval guardを検証し、所有ページと共有キーを回収する |
 | `deploy-and-notion-cleanup-smoke` | 専用 Worker を deploy し、所有する期限到来・将来日時の Notion page だけで期限判定と interval guard を検証後、両 page を cleanup する |
@@ -154,7 +161,7 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 
 復旧モードでは既存run IDを必須とし、他モードへの指定を拒否する。一覧取得で適用前に停止したことがstageから確定し、checkpointもNotion page IDもない旧delta記録では、Notion再検索で0件を確認した後に未作成として回収を完了できる。適用開始の痕跡がある場合はdirtyを維持する。
 
-日程変更のシナリオは、ステージングの Notion 内部 DB に作るテストページの下に内部・公開 DB を用意する。定例会にはステージングのリマインド用チャンネルを割り当てる。日程変更通知を Discord API から読み戻し、同じイベントの作成通知への返信であることを照合する。参加表明用の Bot の ✅ は作成通知だけに付くことを確認する。前日通知と翌日切り替えは、対象予定と検証時刻を渡して通常の判定処理を呼び、外部 API への反映を読み戻す。翌日の切り替えは、日程変更後の開始時刻（日本時間）の1秒前と到達時を検証する。
+日程変更のシナリオは、ステージングの Notion 内部 DB に作るテストページの下に内部・公開 DB を用意する。試験所有の親シリーズに限って内部公開とステージングのリマインド用チャンネルを指定する。本番の設定 DO は使わない。日程変更通知を Discord API から読み戻し、同じイベントの作成通知への返信であることを照合する。参加表明用の Bot の ✅ は作成通知だけに付くことを確認する。前日通知と翌日切り替えは、対象予定と検証時刻を渡して通常の判定処理を呼び、外部 API への反映を読み戻す。翌日の切り替えは、日程変更後の開始時刻（日本時間）の1秒前と到達時を検証する。
 
 書き込みモードは、各 `seed_fixture`、`trigger_sync`、または所有資源限定の `trigger_job` の監査開始記録がある service / scenario だけを run ID 付きで cleanup する。実行 CLI 内の cleanup に加え、workflow の `always()` step でも一時失敗を最大3回再試行する。所有権不一致、旧 manifest、対象 fingerprint 不一致は再試行せず、他 run の資源を削除しない。
 
@@ -366,7 +373,7 @@ MCPは `trigger_sync(scenario="sync_faults", sync_phase="prepare" / "advance" / 
 
 ## 古いqueueによる残件喪失の対策
 
-`discord_retry_state.py` は未処理のupsert・delete・notifyをsnapshotの指紋JSON内の `_pending_sync` にも記録する。通知先と投稿済みmessage IDも保持する。保存は従来どおりqueueを先に書き、続いて観測指紋と残件情報を同じsnapshot値へ書く。次回はqueueを優先し、snapshotだけに残る操作を補完する。同じIDは重複させず、どちらかがupsertなら未適用の可能性を優先し、通知だけの再試行へ縮めない。投稿済みmessage IDはIDのない古い値で消さず、通知先・message IDの矛盾は処理前に拒否する。
+`discord_retry_state.py` は未処理のupsert・delete・notifyをsnapshotの指紋JSON内の `_pending_sync` にも記録する。通知先と投稿済みmessage IDも保持する。保存は従来どおりqueueを先に書き、続いて観測指紋と残件情報を同じsnapshot値へ書く。次回はqueueを優先し、snapshotだけに残る操作を補完する。同じIDは重複させず、どちらかがupsertなら未適用の可能性を優先し、通知だけの再試行へ縮めない。通知の設定版が違うときは新しい版を優先する。同じ版の投稿済みmessage IDはIDのない古い値で消さず、通知先・message IDの矛盾は処理前に拒否する。
 
 比較前に残件情報を指紋から分離するため、通知待ちだけでイベント更新と判定しない。削除待ちはsnapshotに記録を残すが、観測イベントには数えない。成功後は該当する残件情報を除く。既存の文字列指紋とqueue形式は引き続き読める。旧形式snapshotに残件情報がなくqueueも古い場合、失われた操作はこの変更だけでは再構成できない。
 

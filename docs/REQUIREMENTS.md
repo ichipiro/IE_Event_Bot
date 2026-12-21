@@ -88,8 +88,10 @@ Node.js 開発依存:
 
 - `GOOGLE_CALENDAR_ID`
 - `GCAL_WEBHOOK_URL`
-- `NOTION_EVENT_INTERNAL_ID`
-- `DISCORD_GUILD_ID`
+- `NOTION_EVENT_INTERNAL_ID`、外部公開用の `NOTION_EVENT_ID`（別 DB）
+- `DISCORD_GUILD_ID`、コマンド用の `DISCORD_APPLICATION_ID` と `DISCORD_APPLICATION_PUBLIC_KEY`
+
+`EVENT_SETTINGS_ENABLED=true` には `GOOGLE_RECURRING_NEXT_ONLY=true`、`SYNC_DO_LOCK_ENABLED=true`、上記の KV・Durable Object、Calendar ID と Guild ID が必要。`EVENT_SETTINGS_ROLE_IDS` はカンマ区切りで指定し、Discord 側でも各ロールに `/event-settings` の利用を許可する。通常 Worker の設定は `EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR=2025` とし、日本時間で2026年以降に始まる予定は整理対象に含めない。[設定と移行](../README.md#45-繰り返し予定の設定)を参照。
 
 全設定は `README.md`、`workers/wrangler.jsonc`、`docs/SECURITY.md` を参照する。値を文書へ複製するより、正本となる設定を確認する。
 

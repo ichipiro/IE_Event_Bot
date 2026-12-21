@@ -17,7 +17,9 @@ from discord_calendar_data import CALENDAR_TIMEZONE, MAX_CALENDAR_YEAR, MIN_CALE
 from discord_calendar_launch import save_activity_month
 from discord_calendar_view import _control_id, render_calendar, render_calendar_error
 from discord_calendar_web import calendar_web_url
+from discord_event_settings import can_manage, is_settings_request, settings_view
 from discord_signature import verify_ed25519 as _verify_ed25519
+from event_settings import SettingsError
 from notion_calendar_data import read_internal_month
 
 
@@ -194,6 +196,24 @@ async def _render_and_edit(
         print("discord_calendar_edit_failed")
 
 
+async def _edit_settings(env, user: str, data: dict, application_id: str, token: str) -> None:
+    try:
+        response = await asyncio.wait_for(settings_view(env, user, data), timeout=_CALENDAR_READ_SECONDS)
+    except SettingsError as exc:
+        text = {
+            "sync_in_progress": "同期中です。同期が終わってから操作してください。",
+            "event_settings_conflict": "設定が既に変更されています。",
+            "event_settings_binding_pending": "予定の初回同期が完了していません。同期後に",
+        }.get(str(exc), "設定を確認できませんでした。")
+        response = {"content": f"{text} /event-settings を実行し直してください。", "components": []}
+    except Exception:
+        response = {"content": "設定の読み書きを確認できませんでした。/event-settings で確認してください。", "components": []}
+    try:
+        await asyncio.wait_for(_edit_response(application_id, token, response), timeout=_EDIT_SECONDS)
+    except Exception:
+        print("discord_event_settings_edit_failed")
+
+
 async def handle_calendar_interaction(env, ctx, request, *, method: str) -> tuple[dict, int]:
     public_key = _env_text(env, "DISCORD_APPLICATION_PUBLIC_KEY")
     if not public_key:
@@ -228,7 +248,8 @@ async def handle_calendar_interaction(env, ctx, request, *, method: str) -> tupl
     if interaction_type == 1:
         return {"type": 1}, 200
     data = _object(payload.get("data"))
-    if not ((interaction_type == 2 and data.get("type") == 1 and data.get("name") == "calendar")
+    settings_request = is_settings_request(interaction_type, data)
+    if not settings_request and not ((interaction_type == 2 and data.get("type") == 1 and data.get("name") == "calendar")
             or (interaction_type == 3 and str(data.get("custom_id") or "").startswith("iecal:"))):
         return {"ok": False, "error": "unsupported_interaction"}, 400
 
@@ -237,6 +258,28 @@ async def handle_calendar_interaction(env, ctx, request, *, method: str) -> tupl
     user_id = _object(member.get("user")).get("id")
     if not _snowflake(guild) or payload.get("guild_id") != guild or not _snowflake(user_id):
         return _private_response("このコマンドは対象のサーバーで利用できます。")
+
+    if settings_request:
+        application_id, token = payload.get("application_id"), payload.get("token")
+        if (not _snowflake(application_id) or application_id != _env_text(env, "DISCORD_APPLICATION_ID")
+                or not isinstance(token, str) or not 1 <= len(token) <= 1024):
+            return {"ok": False, "error": "invalid_interaction"}, 400
+        if not can_manage(env, member):
+            return _private_response("予定の設定を変更する権限がありません。")
+        if interaction_type == 3:
+            flags = _object(payload.get("message")).get("flags")
+            if (type(flags) is not int or not flags & _EPHEMERAL
+                    or not str(data.get("custom_id")).startswith(f"ieevt:{user_id}:")):
+                return _private_response("/event-settings を実行し直してください。")
+        elif "custom_id" in data:
+            return _private_response("無効な操作です。")
+        work = _edit_settings(env, user_id, data, application_id, token)
+        try:
+            ctx.waitUntil(work)
+        except Exception:
+            work.close()
+            return _private_response("設定画面を表示できませんでした。")
+        return ({"type": 6} if interaction_type == 3 else {"type": 5, "data": {"flags": _EPHEMERAL}}), 200
 
     today = datetime.fromtimestamp(now, CALENDAR_TIMEZONE).date()
     if interaction_type == 2:

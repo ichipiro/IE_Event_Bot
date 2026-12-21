@@ -10,7 +10,9 @@ from workers import fetch
 
 from discord_calendar_data import CalendarEvent, CalendarReadError, _display_order, _event_time, _month_bounds, _month_days
 from discord_notion_sync import _discord_event_url
-from event_names import is_regular_meeting
+from event_settings import SettingsError, settings_enabled
+from external_events import publication_allowed
+from state import StateStore
 from google_apply_sync import _env_text, _notion_headers, _prop
 
 
@@ -129,7 +131,7 @@ def _notion_event(env, database_id: str, page: dict, *, public: bool) -> Calenda
         return None
     title = _text_property(properties, _prop(env, "NOTION_PROP_TITLE", "イベント名"), "title")
     when = _property(properties, _prop(env, "NOTION_PROP_DATE", "日時"), "date")
-    if not title or (public and is_regular_meeting(title)) or not isinstance(when, dict):
+    if not title or not isinstance(when, dict):
         return None
 
     zone = when.get("time_zone")
@@ -146,17 +148,54 @@ def _notion_event(env, database_id: str, page: dict, *, public: bool) -> Calenda
     return CalendarEvent(page_id, title, start, end, location, event_link)
 
 
+async def _hidden_occurrences(env) -> set[str]:
+    """同期待ちでも、内部公開に切り替えた選出回を公開画面に出さない。"""
+    state = StateStore(env)
+    try:
+        rules = await state.get_series_rules()
+        private = {sid for sid, rule in rules.items() if not rule.options.public}
+        if not private:
+            return set()
+        registry = await state.get_json("sync:google_recurring")
+        if (not isinstance(registry, dict) or registry.get("version") != 1
+                or registry.get("calendar_id") != _env_text(env, "GOOGLE_CALENDAR_ID")
+                or not isinstance(registry.get("series"), dict)):
+            raise CalendarReadError("notion_calendar_settings_unavailable")
+        # 旧行にはGoogleイベントIDがなく、メッセージIDだけがある場合もある。
+        hidden = set()
+        mapping = await state.get_gcal_discord_map()
+        for sid in private:
+            rule = rules[sid]
+            hidden.update((rule.google_id, rule.resolved_discord_id(mapping), rule.withdrawn_id))
+            if sid in registry["series"]:
+                entry = registry["series"][sid]
+                if not isinstance(entry, dict) or not isinstance(entry.get("selected_id"), str):
+                    raise CalendarReadError("notion_calendar_settings_unavailable")
+                hidden.update((entry["selected_id"], mapping.get(entry["selected_id"], "")))
+        return hidden - {""}
+    except SettingsError:
+        raise CalendarReadError("notion_calendar_settings_unavailable") from None
+
+
 async def _read_notion_month(env, database_id: str, year: int, month: int, *, public: bool) -> dict[int, list[CalendarEvent]]:
     first, following = _month_bounds(year, month)
     if not database_id or not _env_text(env, "NOTION_TOKEN", ""):
         raise CalendarReadError("notion_calendar_config_missing")
 
+    hidden = await _hidden_occurrences(env) if public and settings_enabled(env) else set()
     result: dict[int, list[CalendarEvent]] = {}
     seen: set[str] = set()
     async for page in _database_pages(env, database_id):
         try:
             event = _notion_event(env, database_id, page, public=public)
             if event is None or event.id in seen:
+                continue
+            if public and not publication_allowed(env, event.start):
+                continue
+            if hidden and any(_text_property(page["properties"], prop, "rich_text") in hidden for prop in (
+                _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"),
+                _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID"),
+            )):
                 continue
             days = _month_days(first, following, event.start, event.end)
         except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):

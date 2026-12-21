@@ -14,6 +14,7 @@ from e2e.e2e_schedule_stage import (
     calendar_token, cleanup_calendar, cleanup_discord, move_calendar_single,
     owned_messages, read_calendar_event, seed_calendar,
 )
+from event_settings import EventOptions, SeriesRule
 from google_calendar_sync import run_google_delta_fetch
 from google_recurring import RECURRING_STATE_KEY
 from jobs import _run_reminder_events
@@ -95,7 +96,26 @@ class _RunKV:
             await self.delete(key)
 
 
+class _ScenarioState(StateStore):
+    """所有する親にのみ固定設定を与え、通常の設定用DOを読み書きしない。"""
+
+    def __init__(self, env, owner, channel):
+        super().__init__(env)
+        self.owner = owner
+        self.rule = SeriesRule(EventOptions(public=False, creation_channel=channel, reminder_channel=channel),
+                               revision=1, notice_revision=1, projection_revision=1)
+
+    async def get_series_rules(self):
+        return {self.owner["parent_id"]: self.rule}
+
+    async def bind_series_event(self, series_id, rule, event, discord_id):
+        _check(series_id == self.owner["parent_id"] and event["id"] in (self.owner["first_id"], self.owner["second_id"])
+               and discord_id and rule == self.rule, "series_binding_mismatch")
+
+
 class _ScenarioEnv:
+    EVENT_SETTINGS_ENABLED = "true"
+    EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR = ""
     GOOGLE_RECURRING_NEXT_ONLY = "true"
     NOTION_SCHEDULE_REQUESTS_ENABLED: str = "true"
     SYNC_ALL_INCLUDE_DISCORD_NOTION = "true"
@@ -110,7 +130,6 @@ class _ScenarioEnv:
         self.GOOGLE_API_BEARER_TOKEN = token
         self.NOTION_EVENT_INTERNAL_ID = owner["internal_db"]
         self.NOTION_EVENT_ID = owner["external_db"]
-        self.REGULAR_MEETING_CHANNEL_ID = env.REMINDER_CHANNEL_ID
         self.REMINDER_CHANNEL_ID = env.EVENT_CREATE_CHANNEL_ID
         self.STATE_KV = _RunKV(env.STATE_KV, owner["run_id"], owner.get("schedule_page_ids", []), record_page=record_page)
 
@@ -254,7 +273,7 @@ async def _test_phase(phase, env, store, owner, invoke):
             owner["schedule_page_ids"] = updated_ids
 
     scenario = _ScenarioEnv(env, owner, await calendar_token(env), record_page=record_page)
-    state = StateStore(scenario)
+    state = _ScenarioState(scenario, owner, str(env.REMINDER_CHANNEL_ID).strip())
     first, second, single = (owner[key] for key in ("first_id", "second_id", "single_id"))
     if phase == "initial":
         # 直接編集を導入する前の状態で、既存ページとDiscord予定を作る。

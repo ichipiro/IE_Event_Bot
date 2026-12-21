@@ -62,6 +62,7 @@ async function startWorker(t, publicKey, api, { activity = false } = {}) {
     compatibility_date: '2026-03-07',
     compatibility_flags: ['python_workers'],
     ...(activity ? {
+      kv_namespaces: [{ binding: 'STATE_KV', id: '0'.repeat(32), remote: false }],
       durable_objects: {
         bindings: [{ name: 'SYNC_COORDINATOR', class_name: 'SyncCoordinator' }],
       },
@@ -70,11 +71,15 @@ async function startWorker(t, publicKey, api, { activity = false } = {}) {
     vars: {
       DISCORD_APPLICATION_PUBLIC_KEY: publicKey,
       DISCORD_GUILD_ID: '100',
-      REGULAR_MEETING_CHANNEL_ID: '201',
       DISCORD_CALENDAR_ORIGIN: origin,
+      EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR: '2025',
       ...(activity ? {
         DISCORD_APPLICATION_ID: applicationId,
         DISCORD_CALENDAR_ACTIVITY_ENABLED: 'true',
+        EVENT_SETTINGS_ENABLED: 'true',
+        EVENT_SETTINGS_ROLE_IDS: '401,402',
+        GOOGLE_RECURRING_NEXT_ONLY: 'true',
+        GOOGLE_CALENDAR_ID: 'calendar-browser-test',
         DISCORD_TOKEN: 'calendar-browser-test-discord',
         NOTION_DISCORD_CALENDAR_ID: '3'.repeat(32),
       } : {}),
@@ -363,7 +368,8 @@ test('カレンダーのブラウザー E2E', { timeout: 90_000 }, async (t) => 
     await details.getByText('15:00〜16:30', { exact: true }).waitFor();
     await details.getByText('第2会議室', { exact: true }).waitFor();
     await details.getByText('ボードゲーム会', { exact: true }).waitFor();
-    assert.doesNotMatch(await page.content(), /定例会|内部確認会|内部会議室/u);
+    await details.getByText('残存した旧定例会', { exact: true }).waitFor();
+    assert.doesNotMatch(await page.content(), /内部確認会|内部会議室/u);
     assert.equal(new URL(page.url()).searchParams.get('day'), '18');
     await page.getByRole('link', { name: '更新', exact: true }).click();
     await details.getByText('冬の交流会', { exact: true }).waitFor();
@@ -373,7 +379,7 @@ test('カレンダーのブラウザー E2E', { timeout: 90_000 }, async (t) => 
     await details.getByText('予定なし', { exact: true }).waitFor();
   });
 
-  await t.test('定例会チャンネルでも内部予定と同じ公開リンクを表示し、匿名端末で開ける', async () => {
+  await t.test('別チャンネルでも同じ公開リンクを表示し、匿名端末で開ける', async () => {
     const mobile = await browser.newContext({ ...browserOptions, viewport: { width: 360, height: 800 } });
     mobile.setDefaultTimeout(browserTimeout);
     try {
@@ -387,7 +393,8 @@ test('カレンダーのブラウザー E2E', { timeout: 90_000 }, async (t) => 
       assert.deepEqual(await mobile.cookies(), []);
       const details = page.getByRole('complementary', { name: '日別の予定' }).locator('[data-day-panel]:visible');
       await details.getByText('冬の交流会', { exact: true }).waitFor();
-      assert.doesNotMatch(await page.content(), /定例会|内部確認会|内部会議室/u);
+      await details.getByText('残存した旧定例会', { exact: true }).waitFor();
+      assert.doesNotMatch(await page.content(), /内部確認会|内部会議室/u);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
     } finally {
       await mobile.close();
@@ -396,6 +403,32 @@ test('カレンダーのブラウザー E2E', { timeout: 90_000 }, async (t) => 
 
   await t.test('Discord Activity で手動テスト用の予定を表示する', async (activityTest) => {
     const activityOrigin = await startWorker(activityTest, publicKeyHex, desktop.request, { activity: true });
+    await activityTest.test('署名付きのシリーズ設定をローカル DO へ保存して読み直す', async () => {
+      const api = desktop.request;
+      assert.equal((await api.post(`${activityOrigin}/test/series`)).status(), 200);
+      const member = { user: { id: '999' }, permissions: '0', roles: ['402'] };
+      async function interact(token, data) {
+        const component = Boolean(data.custom_id);
+        const reply = await sendInteraction(api, activityOrigin, privateKey, {
+          type: component ? 3 : 2, token, application_id: applicationId, guild_id: '100', member, data,
+          ...(component ? { message: { flags: 64 } } : {}),
+        });
+        assert.deepEqual(reply, component ? { type: 6 } : { type: 5, data: { flags: 64 } });
+        return waitDiscordMessage(api, activityOrigin, token);
+      }
+      const list = await interact('series-list', { type: 1, name: 'event-settings' });
+      const menu = list.components[0].components[0];
+      const selection = { component_type: 3, custom_id: menu.custom_id, values: [menu.options[0].value] };
+      const view = await interact('series-open', selection);
+      assert.match(view.content, /作成・日程変更：ON/u);
+      const toggle = view.components[0].components.find((control) => control.label === '作成通知をOFF');
+      const updated = await interact('series-save', { component_type: 2, custom_id: toggle.custom_id });
+      assert.match(updated.content, /保存しました/u);
+      assert.match(updated.content, /照合待ち/u);
+      const reopened = await interact('series-reopen', selection);
+      assert.match(reopened.content, /作成・日程変更：OFF/u);
+      assert.match(reopened.content, /照合待ち/u);
+    });
     const activityCommand = await sendCalendarCommand(desktop.request, activityOrigin, privateKey, activityChannelId, 'activity-calendar');
     assert.deepEqual(activityCommand, { type: 12 });
     const otherCommand = await sendCalendarCommand(desktop.request, activityOrigin, privateKey, '201', 'other-activity-calendar', 11);
@@ -422,7 +455,8 @@ test('カレンダーのブラウザー E2E', { timeout: 90_000 }, async (t) => 
     assert.equal(publicView.status(), 200);
     const publicCalendar = await publicView.text();
     assert.match(publicCalendar, /冬の交流会/u);
-    assert.doesNotMatch(publicCalendar, /内部確認会|内部会議室|手動確認会|手動テスト会場|定例会/u);
+    assert.match(publicCalendar, /残存した旧定例会/u);
+    assert.doesNotMatch(publicCalendar, /内部確認会|内部会議室|手動確認会|手動テスト会場|手動定例会/u);
 
     await activityTest.test('起動中の Activity を照合して指定月の予定を取得する', async (calendarTest) => {
       const embedded = await browser.newContext({ ...browserOptions, viewport: { width: 1240, height: 820 } });

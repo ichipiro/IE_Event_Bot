@@ -1,12 +1,19 @@
 import asyncio
 import json
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from inspect import isawaitable
 from uuid import uuid4
 
+from event_settings import (
+    EventOptions, SeriesRule, SettingsError, decode_rules, selected_binding, settings_enabled, settings_scope,
+    validate_registry,
+)
+
 
 _JS_ABSENT_VALUES = frozenset(("jsnull", "jsundefined"))
+_SERIES_INDEX_KEYS = frozenset(("sync:google_recurring", "map:gcal_discord"))
 _JOB_WRITE_KEYS = frozenset((
     "qa_cache", "reminder_cache", "cleanup:last_epoch",
     "result:job_qa_check", "result:job_reminder", "result:job_cleanup",
@@ -50,7 +57,7 @@ class StateStore:
 
     def __init__(self, env):
         self.env = env
-        self._notion_schedule_writes: dict[str, str] = {}
+        self._recent_writes: dict[str, str] = {}
 
     def enabled(self) -> bool:
         """STATE_KV バインディングの有無を返す。"""
@@ -95,20 +102,22 @@ class StateStore:
             return {}
         return data if isinstance(data, dict) else {}
 
-    async def get_text(self, key: str) -> str | None:
-        """KV から文字列を取得し、未設定値と空文字は None として扱う。"""
-        if key in self._notion_schedule_writes:
-            return self._notion_schedule_writes[key]
+    async def _kv_text(self, key: str) -> str | None:
+        """未設定のJS値と、同じ文字列を含む保存済みデータを区別する。"""
+        if key in self._recent_writes:
+            return self._recent_writes[key]
         kv = self._kv()
         if kv is None:
             return None
         value = await kv.get(key)
-        if value is None:
+        if value is None or (not isinstance(value, str) and str(value) in _JS_ABSENT_VALUES):
             return None
-        text = str(value).strip()
-        if text in _JS_ABSENT_VALUES:
-            return None
-        return text or None
+        return str(value).strip()
+
+    async def get_text(self, key: str) -> str | None:
+        """KV から文字列を取得し、未設定値と空文字は None として扱う。"""
+        text = await self._kv_text(key)
+        return None if text in _JS_ABSENT_VALUES else text or None
 
     async def put_text(self, key: str, value: str):
         """KV へ文字列を書き込む。"""
@@ -125,13 +134,13 @@ class StateStore:
                 # 受付と通知への引き継ぎが同じ秒に完了した場合のKV書込み制限。
                 await asyncio.sleep(1)
                 await kv.put(key, text)
-            self._notion_schedule_writes[key] = text
+            self._recent_writes[key] = text
             return
         if key not in _JOB_WRITE_KEYS:
             await kv.put(key, text)
-            if key.startswith(_NOTION_BASELINE_PREFIX):
-                # 同じ同期内のGoogle・Notion・Discord処理には直前に保存した日時を使う。
-                self._notion_schedule_writes[key] = text
+            if key.startswith(_NOTION_BASELINE_PREFIX) or key in _SERIES_INDEX_KEYS:
+                # 同じ同期内の通知では、KV反映待ちでも直前に保存した選出回とIDを使う。
+                self._recent_writes[key] = text
             return
         # 外部通知やarchiveは再実行せず、応答喪失時も同じ値だけを再保存する。
         for attempt in range(_JOB_WRITE_ATTEMPTS):
@@ -153,14 +162,32 @@ class StateStore:
         return True
 
     async def get_json(self, key: str, default=None):
-        """KV の JSON 文字列を辞書等へ復元する。失敗時は default。"""
-        text = await self.get_text(key)
-        if not text:
+        """シリーズの照合に使う台帳と対応表は、破損時に空の状態へ戻さない。"""
+        strict = key in _SERIES_INDEX_KEYS and settings_enabled(self.env)
+        if strict:
+            try:
+                text = await self._kv_text(key)
+            except Exception:
+                raise SettingsError("event_settings_unavailable") from None
+        else:
+            text = await self.get_text(key)
+        if text is None:
             return default
         try:
-            return json.loads(text)
+            value = json.loads(text)
         except Exception:
+            if strict:
+                raise SettingsError("event_settings_registry_invalid") from None
             return default
+        if strict:
+            if not isinstance(value, dict):
+                raise SettingsError("event_settings_registry_invalid")
+            if key == "sync:google_recurring":
+                validate_registry(value)
+            elif any(not gid or gid.strip() != gid or not isinstance(did, str) or not did or did.strip() != did
+                     for gid, did in value.items()):
+                raise SettingsError("event_settings_registry_invalid")
+        return value
 
     async def put_json(self, key: str, payload):
         """Python オブジェクトを JSON 化して KV へ保存する。"""
@@ -177,6 +204,61 @@ class StateStore:
             return False
         await self.put_text(key, next_text)
         return True
+
+    async def _settings_rpc(self, action: str, **fields) -> dict:
+        if (not settings_enabled(self.env) or not self.enabled()
+                or not _bool_env(getattr(self.env, "SYNC_DO_LOCK_ENABLED", None), default=True)
+                or not _bool_env(getattr(self.env, "GOOGLE_RECURRING_NEXT_ONLY", None))):
+            raise SettingsError("event_settings_unavailable")
+        scope = settings_scope(self.env)
+        try:
+            result = await self._sync_do_rpc(self._sync_do_stub(self._sync_do()), action, {"scope": scope, **fields})
+        except Exception:
+            raise SettingsError("event_settings_unavailable") from None
+        if not result or result.get("ok") is not True:
+            raise SettingsError((result or {}).get("error") or "event_settings_unavailable")
+        return result
+
+    async def get_series_rules(self) -> dict[str, SeriesRule]:
+        if not settings_enabled(self.env):
+            return {}
+        result = await self._settings_rpc("get_event_settings")
+        return decode_rules(result.get("rules"))
+
+    async def save_series_rule(self, series_id: str, revision: int, options: EventOptions) -> SeriesRule:
+        initial = {}
+        registry = await self.get_json("sync:google_recurring")
+        mapping = await self.get_gcal_discord_map()
+        if registry is not None:
+            if (registry.get("calendar_id") != str(getattr(self.env, "GOOGLE_CALENDAR_ID", "")).strip()
+                    or series_id not in registry["series"]):
+                raise SettingsError("event_settings_registry_invalid")
+            entry = registry["series"][series_id]
+            binding = selected_binding(entry, mapping)
+            if revision == 0:
+                if binding["google_id"] and not binding["discord_id"]:
+                    # 選出台帳とキューのどちらかで初回反映待ちなら、設定保存で反映を止めない。
+                    if entry.get("apply_pending"):
+                        raise SettingsError("event_settings_binding_pending")
+                    queue = await self.get_json("sync:google_apply_queue", [])
+                    if not isinstance(queue, list):
+                        raise SettingsError("event_settings_registry_invalid")
+                    if any(isinstance(event, dict) and event.get("id") == binding["google_id"] for event in queue):
+                        raise SettingsError("event_settings_binding_pending")
+                initial["binding"] = binding
+        result = await self._settings_rpc("save_event_settings", series_id=series_id, revision=revision,
+                                          options=asdict(options), **initial)
+        return SeriesRule.decode(result.get("rule", {}))
+
+    async def record_initial_registration(self, series_id: str, google_id: str, *, skipped: bool) -> None:
+        """設定の初回保存前に、Discord未登録を確認した回だけを識別できるようにする。"""
+        await self._settings_rpc("record_event_registration", series_id=series_id, revision=0,
+                                 google_id=google_id, skipped=skipped)
+
+    async def bind_series_event(self, series_id: str, rule: SeriesRule, event: dict, discord_id: str) -> None:
+        await self._settings_rpc("bind_event_settings", series_id=series_id, revision=rule.revision,
+                                 google_id=event["id"], discord_id=discord_id,
+                                 all_day=bool((event.get("start") or {}).get("date")))
 
     async def get_e2e_manifest(self, service: str) -> dict | None:
         """E2E cleanup manifest を強整合な Durable Object から取得する。"""

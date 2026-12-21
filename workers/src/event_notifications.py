@@ -1,12 +1,15 @@
-"""イベント名に応じてDiscord通知先を解決する。"""
+"""予定登録の可否と個別設定から、Discordの通知先を解決する。"""
 
-from event_names import is_regular_meeting
+from event_settings import EventOptions
 
 
-def event_notification_channel(env, event: dict, default_key: str) -> str:
-    """定例会の専用チャンネルを優先し、未設定なら通常の通知先を返す。"""
-    if is_regular_meeting(str((event or {}).get("name") or "")):
-        channel = str(getattr(env, "REGULAR_MEETING_CHANNEL_ID", "") or "").strip()
-        if channel:
-            return channel
-    return str(getattr(env, default_key, "") or "").strip()
+def creation_channel(env, options: EventOptions) -> str:
+    if not options.discord or not options.creation:
+        return ""
+    return options.creation_channel or str(getattr(env, "EVENT_CREATE_CHANNEL_ID", "") or "").strip()
+
+
+def reminder_channel(env, options: EventOptions) -> str:
+    if not options.discord or not options.reminder:
+        return ""
+    return options.reminder_channel or str(getattr(env, "REMINDER_CHANNEL_ID", "") or "").strip()

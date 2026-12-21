@@ -185,6 +185,11 @@ class SyncCoordinator(DurableObject):
         action = str(payload.get("action") or "").strip().lower()
         now = time.time()
 
+        if action in ("get_event_settings", "save_event_settings", "bind_event_settings", "record_event_registration"):
+            from event_settings import settings_action
+            lock = _decode_lock_record(await self.ctx.storage.get("lock")) if action == "save_event_settings" else {}
+            return await settings_action(self.ctx.storage, payload, locked=float(lock.get("expires_at") or 0) > now)
+
         if action in ("save_activity_month", "load_activity_month"):
             from discord_calendar_launch import activity_month_action
             return await activity_month_action(self.ctx.storage, action, payload, now)

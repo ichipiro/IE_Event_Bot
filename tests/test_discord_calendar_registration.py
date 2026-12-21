@@ -62,6 +62,27 @@ def test_registration_rejects_unauthorized_requests_and_other_methods(
     assert response.status == status
 
 
+def test_event_settings_registration_is_opt_in_and_admin_by_default(worker, monkeypatch):
+    url = REGISTER_URL.replace("calendar", "event-settings")
+    requests = []
+
+    async def discord(endpoint, **options):
+        requests.append((endpoint, json.loads(options["body"])))
+        return Response(command_result(name="event-settings"))
+
+    monkeypatch.setattr(discord_calendar_registration, "fetch", discord)
+    assert asyncio.run(worker.fetch(Request(url, method="POST"))).status == 401
+    assert asyncio.run(worker.fetch(Request(url, headers=AUTH_HEADERS))).status == 405
+    assert asyncio.run(worker.fetch(Request(url, method="POST", headers=AUTH_HEADERS))).status == 503
+    worker.env.EVENT_SETTINGS_ENABLED = "true"
+    worker.env.EVENT_SETTINGS_ROLE_IDS = "123,456"
+    result = asyncio.run(worker.fetch(Request(url, method="POST", headers=AUTH_HEADERS)))
+    assert result.status == 200 and asyncio.run(result.json())["command"] == "event-settings"
+    [(endpoint, body)] = requests
+    assert endpoint.endswith(f"/applications/{APPLICATION_ID}/guilds/{GUILD_ID}/commands")
+    assert body["name"] == "event-settings" and body["default_member_permissions"] == "8"
+
+
 @pytest.mark.parametrize("discord_status", [200, 201])
 def test_registration_upserts_only_calendar_in_the_configured_guild(worker, monkeypatch, discord_status) -> None:
     requests = []

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.0...v0.13.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **e2e:** 日程変更シナリオのDO障害を処理段階別に識別する ([65847a6](https://github.com/ichipiro/IE_Event_Bot/commit/65847a670417f7903e1ae659c7d9c631f51bf758))
+* **e2e:** 日程変更シナリオのDO障害を処理段階別に識別する ([1f71f32](https://github.com/ichipiro/IE_Event_Bot/commit/1f71f323c51ce8c8527710369508cd9e949d2211))
+
 ## [0.13.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.12.1...v0.13.0) (2026-12-21)
 
 

@@ -43,6 +43,12 @@ _CALENDAR_COMMAND = {
 }
 
 
+_SETTINGS_COMMAND = {
+    "type": 1, "name": "event-settings", "description": "繰り返し予定の公開範囲・Discord登録・通知を設定します",
+    "default_member_permissions": "8",
+}
+
+
 class CalendarRegistrationConfigError(ValueError):
     """コマンド登録の設定エラーを固定コードで返す。"""
 
@@ -73,11 +79,14 @@ async def discord_json(method: str, path: str, headers: dict[str, str], payload:
     return response.status, await response.json() if response.status in (200, 201) else None
 
 
-async def upsert_guild_calendar(application_id: str, guild_id: str, headers: dict[str, str]) -> tuple[dict, int]:
+async def upsert_guild_calendar(
+    application_id: str, guild_id: str, headers: dict[str, str], *, settings: bool = False,
+) -> tuple[dict, int]:
+    definition = _SETTINGS_COMMAND if settings else _CALENDAR_COMMAND
     path = f"/applications/{application_id}/guilds/{guild_id}/commands"
     try:
         discord_status, command = await asyncio.wait_for(
-            discord_json("POST", path, headers, _CALENDAR_COMMAND), timeout=REQUEST_TIMEOUT_SECONDS,
+            discord_json("POST", path, headers, definition), timeout=REQUEST_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
         return {"ok": False, "error": "calendar_registration_discord_timeout"}, 504
@@ -88,18 +97,18 @@ async def upsert_guild_calendar(application_id: str, guild_id: str, headers: dic
         return {"ok": False, "error": "calendar_registration_discord_rejected", "discord_status": discord_status}, 502
     if (
         not isinstance(command, dict)
-        or command.get("name") != "calendar"
+        or command.get("name") != definition["name"]
         or command.get("application_id") != application_id
         or command.get("guild_id") != guild_id
         or not _SNOWFLAKE.fullmatch(str(command.get("id") or ""))
     ):
         return {"ok": False, "error": "calendar_registration_response_invalid"}, 502
-    return {"ok": True, "command": "calendar", "command_id": str(command["id"])}, 200
+    return {"ok": True, "command": definition["name"], "command_id": str(command["id"])}, 200
 
 
-async def register_calendar_command(env) -> tuple[dict, int]:
+async def register_calendar_command(env, *, settings: bool = False) -> tuple[dict, int]:
     try:
         application_id, guild_id, headers = calendar_registration_settings(env)
     except CalendarRegistrationConfigError as exc:
         return {"ok": False, "error": str(exc)}, 503
-    return await upsert_guild_calendar(application_id, guild_id, headers)
+    return await upsert_guild_calendar(application_id, guild_id, headers, settings=settings)

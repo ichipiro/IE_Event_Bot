@@ -55,6 +55,8 @@ class SingleScheduleScenario(ScheduleScenario):
 def test_single_notion_edit_retries_notification_without_repatching_google(monkeypatch, next_only):
     scenario = SingleScheduleScenario(monkeypatch)
     scenario.worker.env.GOOGLE_RECURRING_NEXT_ONLY = next_only
+    # 全回展開の旧構成では、選出台帳を使うシリーズ設定も無効にする。
+    scenario.worker.env.EVENT_SETTINGS_ENABLED = next_only
     scenario.run_manual()
     prior_ordinary_writes = scenario.ordinary_google_writes
     assert prior_ordinary_writes == 1

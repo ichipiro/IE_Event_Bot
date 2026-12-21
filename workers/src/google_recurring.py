@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
 from urllib.parse import quote, urlencode
 
+from event_settings import SeriesRule
 from google_event_content import google_content_hash
 from google_schedule_update import ScheduleValueError, google_schedule
 
@@ -158,7 +159,7 @@ async def _next_instance(
 
 async def select_recurring_events(
     calendar_id: str, bearer_token: str, candidate: dict, events: list[dict],
-    *, now_utc: datetime, fetch_impl,
+    *, now_utc: datetime, fetch_impl, rules: dict[str, SeriesRule] | None = None,
 ) -> tuple[list[dict], dict, list[str]]:
     """通常予定と選出回の変更だけを返し、保存は呼出元の適用成功後へ委ねる。"""
     series = candidate["series"]
@@ -217,7 +218,11 @@ async def select_recurring_events(
         dirty = changes != entry.get("change_hash", "")
         due = not entry["advance_at"] or now_utc >= _parse_instant(entry["advance_at"])
         missing_schedule = bool(entry["selected_id"] and not entry.get("schedule"))
-        if not dirty and not due and not missing_schedule:
+        # Googleの更新がなくても、初回移行・公開範囲・Discord登録の変更を適用する。
+        rule = (rules or {}).get(series_id, SeriesRule())
+        projection = [rule.options.public, rule.options.discord, rule.projection_revision]
+        reapply = rules is not None and entry.get("projection") != projection
+        if not dirty and not due and not missing_schedule and not reapply:
             continue
         selected, current_elapsed = await _next_instance(
             calendar_id, bearer_token, series_id, entry, now_utc, fetch_impl, cancelled_occurrences,
@@ -226,6 +231,8 @@ async def select_recurring_events(
         new_id = str((selected or {}).get("id") or "")
         if old_id != new_id and not (due or current_elapsed):
             cancel_selected(series_id, entry)
+        if rules is not None:
+            entry["projection"] = projection
         if selected is None:
             entry.update(selected_id="", content_hash="", advance_at=_rfc3339(_next_day(now_utc)), change_hash=changes, schedule=None)
             continue
@@ -234,7 +241,9 @@ async def select_recurring_events(
             schedule = google_schedule(selected)
         except ScheduleValueError:
             raise RecurringError("google_recurring_schedule_invalid") from None
-        if old_id != new_id or content_hash != entry["content_hash"]:
+        if rules is not None:
+            entry["title"] = str(selected.get("summary") or "(タイトルなし)")[:100]
+        if reapply or old_id != new_id or content_hash != entry["content_hash"]:
             selected_events.append(selected)
         advance_at = _occurrence_advance_at(_event_time(selected, "start"), _event_time(selected, "end"))
         entry.update(selected_id=new_id, content_hash=content_hash, advance_at=_rfc3339(advance_at), change_hash=changes, schedule=schedule)

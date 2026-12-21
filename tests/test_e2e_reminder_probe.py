@@ -176,6 +176,7 @@ def install_discord_api_stub(
 def test_reminder_probe_notifies_once_and_cleans_owned_resources(monkeypatch) -> None:
     events, messages, calls, _ = install_discord_api_stub(monkeypatch)
     env = make_env()
+    env.EVENT_SETTINGS_ENABLED = "true"
     state = StateStore(env)
 
     result = run(e2e_reminder_probe.run_reminder_probe(env, state, RUN_ID))

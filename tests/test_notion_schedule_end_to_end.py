@@ -112,7 +112,7 @@ def test_failed_notification_retries_without_reapplying_notion_calendar_edit(mon
     assert instant(scenario.page["properties"]["日時"]["date"]["start"]) == expected_start
     assert scenario.request_queries >= 2
     assert len(scenario.schedule_patches) == 1
-    assert len(scenario.messages) == 2 and scenario.messages[-1]["channel"] == "meeting-channel"
+    assert len(scenario.messages) == 2 and scenario.messages[-1]["channel"] == "default-channel"
     assert "日程が変更" in scenario.messages[-1]["content"]
 
 

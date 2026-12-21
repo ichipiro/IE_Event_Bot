@@ -10,7 +10,8 @@ from workers import fetch as _runtime_fetch
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_auth import get_google_access_token
 from google_calendar_sync import DELTA_OVERLAP
-from event_names import REGULAR_MEETING_LABEL, is_regular_meeting
+from event_settings import SeriesRule, SettingsError, settings_enabled
+from external_events import publication_allowed
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
 from notion_schedule_store import (
     NotionScheduleError,
@@ -20,6 +21,7 @@ from notion_schedule_store import (
 )
 
 _DISCORD_ACK_PENDING = "_ie_discord_ack_pending"
+_DISCORD_NOT_FOUND = object()
 _APPLIED_KEY = "sync:google_applied"
 
 
@@ -568,6 +570,8 @@ async def _discord_api_request(env, method: str, path: str, payload=None):
     )
     # 読み取り
     status = int(response.status)
+    if method.upper() == "GET" and status == 404:
+        return _DISCORD_NOT_FOUND
     if method.upper() == "DELETE" and status == 404:
         # 前回の削除成功後に状態保存が失敗していても、取消を完了できる。
         return {}
@@ -631,11 +635,6 @@ def _build_discord_payload(env, event: dict):
     location = str((event or {}).get("location") or fallback_loc).strip()
     original_name = str((event or {}).get("summary") or "(タイトルなし)")
     name = original_name[: max(1, limit_name)]
-    if is_regular_meeting(original_name) and not is_regular_meeting(name):
-        # 続くDiscordポーリングでも公開除外の分類を維持する。
-        if limit_name < len(REGULAR_MEETING_LABEL):
-            return None
-        name = name[: limit_name - len(REGULAR_MEETING_LABEL)] + REGULAR_MEETING_LABEL
     return {
         "name": name,
         "description": _build_discord_description(
@@ -731,18 +730,82 @@ ws    Discord ID(message_id / mapped_id) 探索順:
     # discord_event_idがNoneでなければDiscord側更新
     if discord_event_id:
         updated = await _discord_update_event(env, discord_event_id, event)
-        if updated is not None:
-            resolved = str((updated or {}).get("id") or discord_event_id)
+        if isinstance(updated, dict):
+            resolved = str(updated.get("id") or discord_event_id)
             gcal_discord_map[google_event_id] = resolved
             return resolved
         return None
     # discord_event_idがNoneならDiscord側新規作成
     created = await _discord_create_event(env, event)
-    if created and (created or {}).get("id"):
+    if isinstance(created, dict) and created.get("id"):
         resolved = str(created["id"])
         gcal_discord_map[google_event_id] = resolved
         return resolved
     return None
+
+
+def _check_external_link(env, page: dict, database: str, google_id: str, rule: SeriesRule, mapping: dict) -> None:
+    """旧形式の公開行は、内部ページの編集可能なIDだけでは所有を認めない。"""
+    if not _page_in_database(page, database):
+        raise RuntimeError("notion_external_page_scope_mismatch")
+    linked = _notion_extract_rich_text(page, _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"))
+    if linked:
+        if linked != google_id:
+            raise RuntimeError("notion_external_page_scope_mismatch")
+        return
+    message_id = _notion_extract_rich_text(page, _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID"))
+    if not message_id or not (message_id == google_id or message_id == mapping.get(google_id)
+                              or (rule.google_id == google_id and message_id == rule.discord_id)):
+        raise RuntimeError("notion_external_page_scope_mismatch")
+
+
+def _verified_discord_id(env, google_id: str, rule: SeriesRule, mapping: dict, page, external_page) -> str:
+    """ページのアーカイブやDiscordの更新・削除前に、両DBと紐付けを照合する。"""
+    discord_id = str(mapping.get(google_id) or "")
+    if discord_id == rule.withdrawn_id and discord_id != rule.discord_id:
+        discord_id = ""
+    if rule.google_id == google_id and rule.discord_id:
+        if discord_id and discord_id != rule.discord_id:
+            raise RuntimeError("discord_binding_conflict")
+        discord_id = rule.discord_id
+    # 編集可能なNotionのメッセージIDだけを根拠に別のDiscord予定を削除しない。
+    for target in (page, external_page):
+        linked_id = _resolve_discord_event_id_for_google_event(env, google_id, target, None, {})
+        if linked_id and linked_id not in (discord_id, rule.withdrawn_id):
+            raise RuntimeError("discord_binding_unverified")
+    if discord_id and any(gid != google_id and did == discord_id for gid, did in mapping.items()):
+        raise RuntimeError("discord_binding_conflict")
+    return discord_id
+
+
+async def _withdraw_discord(env, state, event: dict, rule: SeriesRule, discord_id: str, page, external_page):
+    """削除着手と完了を記録し、Notionには検索用のGoogle IDを残す。"""
+    google_id = event["id"]
+    series_id = event["recurringEventId"]
+    if discord_id:
+        if not _discord_sync_available(env):
+            raise RuntimeError("discord_delete_unavailable")
+        await state.bind_series_event(series_id, rule, event, discord_id)
+        if not await _discord_delete_event(env, discord_id):
+            raise RuntimeError("discord_delete_failed")
+    await state.bind_series_event(series_id, rule, event, "")
+    for target in (page, external_page):
+        if target and not await _notion_update_event(env, target["id"], message_id=google_id):
+            raise RuntimeError("notion_withdraw_writeback_failed")
+
+
+async def _resume_discord_id(env, rule: SeriesRule) -> str:
+    """削除の成否が不明なときだけ実在を確認し、通信失敗では重複作成しない。"""
+    if not rule.discord_id or rule.discord_id != rule.withdrawn_id:
+        return rule.discord_id
+    guild_id = _env_text(env, "DISCORD_GUILD_ID")
+    result = await _discord_api_request(env, "GET", f"/guilds/{guild_id}/scheduled-events/{rule.discord_id}")
+    if result is _DISCORD_NOT_FOUND:
+        return ""
+    if (not isinstance(result, dict) or result.get("id") != rule.discord_id
+            or result.get("guild_id", guild_id) != guild_id):
+        raise RuntimeError("discord_binding_unverified")
+    return rule.discord_id
 
 
 def _fingerprint(value) -> str:
@@ -785,6 +848,7 @@ def _trim_applied(applied: dict, cursor: datetime, listed_ids: set[str]) -> dict
 async def apply_google_events(
     env, state, events: list[dict], *, discord_syncer=None, notion_updater=None,
     recurring_selection: set[str] | None = None,
+    recurring_entries: dict[str, dict] | None = None,
     confirmed_events: dict[str, dict] | None = None,
     delta_cursor: str | None = None,
 ):
@@ -802,6 +866,18 @@ async def apply_google_events(
         and internal_db.replace("-", "").lower() != external_db.replace("-", "").lower()
     )
 
+    try:
+        rules = await state.get_series_rules() if settings_enabled(env) else {}
+        # 設定値の誤りで期間制限を解除しない。
+        publication_allowed(env, None)
+        gcal_discord_map = await state.get_gcal_discord_map() if state.enabled() else {}
+        # 古い対応表には別の開催回しかないこともある。対象のIDが届くまで上書きしない。
+        for rule in rules.values():
+            if rule.binding_pending:
+                rule.resolved_discord_id(gcal_discord_map)
+    except (SettingsError, ValueError) as exc:
+        return {"ok": False, "error": str(exc), "processed": 0}
+
     # 1回あたりの最大処理件数を決める
     queue_key = "sync:google_apply_queue"
     max_events_raw = _env_text(env, "GOOGLE_APPLY_MAX_EVENTS_PER_RUN", "10")
@@ -812,13 +888,11 @@ async def apply_google_events(
 
     # state からマップとキューを読む
     if state.enabled():
-        gcal_discord_map = await state.get_gcal_discord_map()
         gcal_notion_map = await state.get_gcal_notion_map()
         queued_events = await state.get_json(queue_key, [])
         if not isinstance(queued_events, list):
             queued_events = []
     else:
-        gcal_discord_map = {}
         gcal_notion_map = {"internal": {}, "external": {}}
         queued_events = []
  
@@ -879,6 +953,13 @@ async def apply_google_events(
                 event = {**event, _DISCORD_ACK_PENDING: queued[_DISCORD_ACK_PENDING]}
         pending[event_id] = event
 
+    # 台帳が先に届いた場合、空や一部だけのキューを書き戻すと未着の残件を消してしまう。
+    if recurring_entries is not None and any(
+        entry.get("apply_pending") and entry["selected_id"] and entry["selected_id"] not in pending
+        for entry in recurring_entries.values()
+    ):
+        return {"ok": False, "error": "google_recurring_queue_pending", "processed": 0}
+
     # 取得の重複だけを除外する。キュー、日時確定、台帳による選出は再試行・再投影が必要。
     merged_queue = []
     for event_id, event in pending.items():
@@ -906,25 +987,32 @@ async def apply_google_events(
         if not google_event_id:
             continue
         origin_discord_event_id = _google_origin_discord_event_id(event)
-        exclude_external = (
-            is_regular_meeting(str(event.get("summary") or ""))
-            and event.get("status") != "cancelled"
-        )
+        series_id = str(event.get("recurringEventId") or "")
+        rule = rules.get(series_id, SeriesRule())
+        cancelled = event.get("status") == "cancelled"
+        exclude_external = not cancelled and not rule.options.public
         processed += 1
         event_failed = False
-        if (exclude_external and external_db
-                and external_db.replace("-", "").lower() == internal_db.replace("-", "").lower()):
+        if external_db and external_db.replace("-", "").lower() == internal_db.replace("-", "").lower():
             had_error = True
             errors.append(f"notion_external_database_conflict:{google_event_id}")
             retry_events.append(event)
             continue
         try:
+            start_dt, end_dt = _parse_google_event_times(event)
+            within_period = cancelled or publication_allowed(env, start_dt)
             # Notion内部DB (マップ -> direct fetch -> DBクエリ).
             page = None
             mapped_internal_page_id = str(internal_map.get(google_event_id) or "")
             # マップで引く
             if mapped_internal_page_id:
                 page = await _notion_get_page(env, mapped_internal_page_id)
+                if rule.revision and page and (
+                    not _page_in_database(page, internal_db)
+                    or _notion_extract_rich_text(page, _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"))
+                    != google_event_id
+                ):
+                    page = None
                 # ページが無ければ削除
                 if not page:
                     internal_map.pop(google_event_id, None)
@@ -941,13 +1029,14 @@ async def apply_google_events(
 
             # Notion外部DB (マップ -> direct fetch -> DBクエリ).
             external_page = None
-            if external_db:
+            if external_db and (within_period or exclude_external):
                 mapped_external_page_id = str(external_map.get(google_event_id) or "")
                 # マップで引く
                 if mapped_external_page_id:
                     external_page = await _notion_get_page(env, mapped_external_page_id)
-                    if exclude_external and external_page and (
-                        not _page_in_database(external_page, external_db)
+                    if rule.revision and external_page and (
+                        (not exclude_external and (external_page.get("archived") or external_page.get("in_trash")))
+                        or not _page_in_database(external_page, external_db)
                         or _notion_extract_rich_text(
                             external_page, _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID"),
                         ) != google_event_id
@@ -987,8 +1076,15 @@ async def apply_google_events(
                     if external_page and external_page.get("id"):
                         external_map[google_event_id] = str(external_page["id"])
 
+            if rule.revision and external_page:
+                _check_external_link(env, external_page, external_db, google_event_id, rule, gcal_discord_map)
+            same_occurrence = rule.google_id == google_event_id
+            verified_id = ""
+            if rule.revision and (cancelled or not rule.options.discord or same_occurrence or google_event_id in gcal_discord_map):
+                verified_id = _verified_discord_id(env, google_event_id, rule, gcal_discord_map, page, external_page)
+
             # キャンセル済みイベントの処理
-            if (event or {}).get("status") == "cancelled":
+            if cancelled:
                 if page:
                     if not await _notion_archive_page(env, page):
                         raise RuntimeError("notion_internal_archive_failed")
@@ -1000,13 +1096,20 @@ async def apply_google_events(
                 if origin_discord_event_id:
                     gcal_discord_map[google_event_id] = origin_discord_event_id
                 else:
+                    if rule.revision:
+                        # 取り下げ後の取消でも、削除対象をNotionから再推定しない。
+                        page = external_page = None
+                        if verified_id:
+                            gcal_discord_map[google_event_id] = verified_id
+                        else:
+                            gcal_discord_map.pop(google_event_id, None)
                     await (discord_syncer or _sync_to_discord)(env, event, page, external_page, gcal_discord_map)
+                if same_occurrence and rule.binding_pending:
+                    await state.bind_series_event(series_id, rule, event, "")
                 continue
 
             if exclude_external and external_db:
                 if external_page:
-                    if not _page_in_database(external_page, external_db):
-                        raise RuntimeError("notion_external_page_scope_mismatch")
                     external_discord_id = _notion_extract_rich_text(
                         external_page, _prop(env, "NOTION_PROP_MESSAGE_ID", "メッセージID"),
                     )
@@ -1014,7 +1117,7 @@ async def apply_google_events(
                             and not await _notion_archive_page(env, external_page)):
                         raise RuntimeError("notion_external_archive_failed")
                     # 公開ページが唯一の対応情報でも、内部同期の失敗後にDiscordを重複作成しない。
-                    if (external_discord_id and external_discord_id != google_event_id
+                    if (rule.options.discord and external_discord_id and external_discord_id != google_event_id
                             and not gcal_discord_map.get(google_event_id)):
                         gcal_discord_map[google_event_id] = external_discord_id
                 external_map.pop(google_event_id, None)
@@ -1026,7 +1129,6 @@ async def apply_google_events(
             event_url = (event or {}).get("htmlLink")
             location = (event or {}).get("location")
             creator_id = str((((event or {}).get("creator") or {}).get("email")) or "unknown")
-            start_dt, end_dt = _parse_google_event_times(event)
             now_utc = datetime.now(timezone.utc)
             # すでに終わったイベントは内部ページ新規作成しない
             skip_internal_create = page is None and end_dt is not None and end_dt.astimezone(timezone.utc) <= now_utc
@@ -1093,7 +1195,7 @@ async def apply_google_events(
                     await save_schedule_baseline(env, state, str(page_id), google_event_id, tracked_schedule)
 
             # 外部Notionページを更新または作成
-            if external_db and not exclude_external:
+            if external_db and within_period and not exclude_external:
                 # 既存ページがある場合は更新
                 if external_page:
                     external_message_id = _notion_extract_rich_text(
@@ -1137,12 +1239,37 @@ async def apply_google_events(
                         external_page = {"id": ext_page_id, "properties": {}}
                         external_map[google_event_id] = str(ext_page_id)
 
+            # Googleのキャンセルと異なり、Discordだけを取り下げる。
+            if not rule.options.discord:
+                await _withdraw_discord(env, state, event, rule, verified_id, page, external_page)
+                gcal_discord_map.pop(google_event_id, None)
+                if event_failed:
+                    retry_events.append(event)
+                continue
+
+            # KV反映待ちやNotion書き戻し失敗でも、DOで確認済みの予定を再作成しない。
+            discord_pages = (page, external_page)
+            if same_occurrence and (rule.discord_id or rule.withdrawn_id):
+                discord_pages = (None, None)
+                resumed_id = await _resume_discord_id(env, rule)
+                if resumed_id:
+                    gcal_discord_map[google_event_id] = resumed_id
+                else:
+                    gcal_discord_map.pop(google_event_id, None)
+
             # Google -> Discord 同期.
             # 元が Discord 由来なら元 Discord イベントIDをそのまま使う
             content_hash = google_content_hash(event)
             private = _google_private_props(event)
             applied_hash = event.get(_DISCORD_ACK_PENDING)
             ack_pending = applied_hash == content_hash
+            linked_id = _resolve_discord_event_id_for_google_event(env, google_event_id, *discord_pages, gcal_discord_map)
+            skip_started = not linked_id and start_dt is not None and start_dt <= datetime.now(timezone.utc)
+            if series_id and not rule.revision and google_event_id in selected_ids and settings_enabled(env):
+                # 未設定の回でも、登録を見送った事実と対応表の反映遅延を区別する。
+                # 以前の見送り記録は、Discordへの作成要求より先に無効にする。
+                skipped = not (origin_discord_event_id or linked_id) and (skip_started or not _discord_sync_available(env))
+                await state.record_initial_registration(series_id, google_event_id, skipped=skipped)
             if origin_discord_event_id:
                 discord_event_id = origin_discord_event_id
                 gcal_discord_map[google_event_id] = origin_discord_event_id
@@ -1150,26 +1277,23 @@ async def apply_google_events(
                   and (ack_pending or (not applied_hash and private.get(DISCORD_CONTENT_HASH) == content_hash))):
                 # Discordへ反映済みの内容だけを省略し、Googleの実編集は通常適用する。
                 discord_event_id = str(gcal_discord_map[google_event_id])
-            elif (start_dt is not None and start_dt <= datetime.now(timezone.utc)
-                    and not _resolve_discord_event_id_for_google_event(
-                        env, google_event_id, page, external_page, gcal_discord_map,
-                    )):
+            elif skip_started:
                 # Discord に対応するイベントがなければ、開始済みの予定は新規作成しない。
                 discord_event_id = None
             # そうでなければ Googleイベントを Discord 側へ作成または更新
             else:
                 # 所有資源E2Eでは、この呼出しだけ固定失敗を注入できる。
                 discord_event_id = await (discord_syncer or _sync_to_discord)(
-                    env,
-                    event,
-                    page,
-                    external_page,
-                    gcal_discord_map,
+                    env, event, *discord_pages, gcal_discord_map,
                 )
                 if _discord_sync_available(env) and not discord_event_id:
                     had_error = True
                     event_failed = True
                     errors.append(f"discord_sync_failed:{google_event_id}")
+
+            if rule.revision and (discord_event_id or (rule.binding_pending and not event_failed)):
+                # Discord同期が無効な場合も、照合できた既存IDを未登録に戻さない。
+                await state.bind_series_event(series_id, rule, event, discord_event_id or verified_id)
 
             if (discord_event_id and not origin_discord_event_id
                     and (applied_hash or (private.get(DISCORD_CONTENT_HASH)
@@ -1215,9 +1339,15 @@ async def apply_google_events(
         await state.set_gcal_discord_map(gcal_discord_map)
         await state.set_gcal_notion_map(gcal_notion_map)
         await state.put_json_if_changed(queue_key, next_queue)
+        waiting = {str(event["id"]) for event in next_queue}
+        if recurring_entries is not None:
+            for entry in recurring_entries.values():
+                if entry["selected_id"] in waiting:
+                    entry["apply_pending"] = True
+                else:
+                    entry.pop("apply_pending", None)
         if cursor is not None:
             # 途中で打ち切った未着手分と失敗分は適用済みにしない。
-            waiting = {str(event["id"]) for event in next_queue}
             for event in target_events:
                 event_id = str(event["id"])
                 if event_id not in waiting and not (recurring_selection is not None and event.get("recurringEventId")):

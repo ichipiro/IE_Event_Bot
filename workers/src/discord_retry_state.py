@@ -66,6 +66,13 @@ def merge_retry_ops(snapshot_ops: list, queue_ops: list) -> list:
             previous["notification"] = new_delivery
             continue
         if isinstance(old_delivery, dict) and isinstance(new_delivery, dict):
+            # 宛先の変更前後でqueueとsnapshotがずれた場合は、新しい設定版を残す。
+            old_settings = old_delivery.get("settings_revision", 0)
+            new_settings = new_delivery.get("settings_revision", 0)
+            if type(old_settings) is int and type(new_settings) is int and old_settings != new_settings:
+                if new_settings > old_settings:
+                    previous["notification"] = new_delivery
+                continue
             old_revision = old_delivery.get("revision", 0)
             new_revision = new_delivery.get("revision", 0)
             if (type(old_revision) is int and type(new_revision) is int

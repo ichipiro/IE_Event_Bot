@@ -53,7 +53,7 @@ def change_schedule(event, *, day=2):
 
 def test_schedule_change_replies_once_in_original_channel_after_rename(monkeypatch):
     env, events, calls, failures = prepare_recurring(monkeypatch)
-    env.REGULAR_MEETING_CHANNEL_ID = "meeting-channel"
+    env.EVENT_CREATE_CHANNEL_ID = "channel"
     assert poll(env)["ok"]
     events[0]["name"] = "名称変更後の予定"
     assert poll(env)["ok"]
@@ -70,9 +70,9 @@ def test_schedule_change_replies_once_in_original_channel_after_rename(monkeypat
     assert calls["post"][1]["message_reference"] == {
         "message_id": "message-1", "fail_if_not_exists": False,
     }
-    assert calls["post_channels"] == ["meeting-channel", "meeting-channel"]
+    assert calls["post_channels"] == ["channel", "channel"]
     assert calls["reaction"] == [
-        "/channels/meeting-channel/messages/message-1/reactions/%E2%9C%85/@me",
+        "/channels/channel/messages/message-1/reactions/%E2%9C%85/@me",
     ]
     assert calls["post"][1]["allowed_mentions"] == {
         "parse": [], "roles": ["role"], "replied_user": False,

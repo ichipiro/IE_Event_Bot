@@ -60,6 +60,38 @@ test("日程変更E2Eは固定段階にrunと版を渡し回収を監査する",
   });
 });
 
+test("日程変更E2EのDO障害は再送せず、固定コードを監査とmanifestに残す", async () => {
+  const runId = "E2E-20261201T120000Z-abcde041";
+  const failures = ["control_stub", "control_acquire", "manifest_read", "manifest_write", "control_release"]
+    .map(step => `schedule_features_${step}_failed`);
+  let attempts = 0;
+  await withClient({ env: ENV,
+    repositoryMetadataImpl: async () => ({ git_sha: "c".repeat(40), dirty: false }),
+    fetchImpl: async url => {
+      if (new URL(url).pathname.endsWith("/status")) { return jsonResponse({ ok: true }); }
+      return jsonResponse({ ok: false, dirty: true, error: failures[attempts++],
+        message: "private-message", owner: "private-owner" }, 409);
+    },
+  }, async client => {
+    for (const error of failures) {
+      const result = parseToolResult(await client.callTool(error.endsWith("release_failed")
+        ? { name: "cleanup_run", arguments: { run_id: runId, service: "schedule_features",
+            confirmation: `cleanup:schedule_features:${runId}` } }
+        : { name: "trigger_sync", arguments: { run_id: runId, scenario: "schedule_features",
+            sync_phase: "prepare", version_sha256: "f".repeat(64) } }));
+      assert.equal(result.status, 409);
+      assert.equal(result.error, error);
+      assert.equal(JSON.stringify(result).includes("private"), false);
+    }
+    assert.equal(attempts, failures.length);
+    const audit = await readAuditEntries(runId);
+    const evidence = parseToolResult(await client.callTool({ name: "collect_evidence", arguments: { run_id: runId } }));
+    assert.deepEqual(audit.filter(row => row.phase === "finish").slice(-failures.length).map(row => row.error), failures);
+    assert.deepEqual(evidence.manifest.operations.slice(-failures.length).map(row => row.error), failures);
+    assert.equal(JSON.stringify([audit, evidence]).includes("private"), false);
+  });
+});
+
 test("日程変更E2Eは異なる段階の成功応答を拒否する", async () => {
   await withClient({ env: ENV, auditImpl: async () => {}, fetchImpl: async () =>
     jsonResponse({ ok: true, run_id: RUN_ID, stage: "initial", dirty: true }),

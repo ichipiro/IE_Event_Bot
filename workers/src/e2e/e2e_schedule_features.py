@@ -48,6 +48,34 @@ def _check(condition, code):
         raise ScheduleCheckError(f"schedule_features_{code}")
 
 
+def _do_error(step: str, exc: Exception | None = None) -> ScheduleCheckError:
+    # 例外本文や任意の型名、ロック所有者はログにも応答にも渡さない。
+    if exc is None:
+        category = "invalid_response"
+    elif isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        category = "timeout"
+    elif isinstance(exc, ConnectionError):
+        category = "connection_error"
+    elif type(exc).__name__ == "JsException":
+        category = "js_exception"
+    elif isinstance(exc, TypeError):
+        category = "type_error"
+    elif isinstance(exc, RuntimeError):
+        category = "runtime_error"
+    else:
+        category = "other"
+    code = f"schedule_features_{step}_failed"
+    print(json.dumps({"event": code, "exception": category}))
+    return ScheduleCheckError(code)
+
+
+async def _save_owner(store: StateStore, owner: dict) -> None:
+    try:
+        await store.put_e2e_manifest(SERVICE, owner)
+    except Exception as exc:
+        raise _do_error("manifest_write", exc) from None
+
+
 def _targets(env):
     values = {key: str(getattr(env, key, "") or "").strip() for key in _TARGET_KEYS}
     _check(all(values.values()) and values["EVENT_CREATE_CHANNEL_ID"] != values["REMINDER_CHANNEL_ID"], "config_invalid")
@@ -269,7 +297,7 @@ async def _test_phase(phase, env, store, owner, invoke):
         page_ids = owner.get("schedule_page_ids", [])
         if page_id not in page_ids:
             updated_ids = [*page_ids, page_id]
-            await store.put_e2e_manifest(SERVICE, {**owner, "schedule_page_ids": updated_ids})
+            await _save_owner(store, {**owner, "schedule_page_ids": updated_ids})
             owner["schedule_page_ids"] = updated_ids
 
     scenario = _ScenarioEnv(env, owner, await calendar_token(env), record_page=record_page)
@@ -336,7 +364,10 @@ async def _test_phase(phase, env, store, owner, invoke):
 
 
 async def _phase(env, store, run_id, phase, invoke):
-    owner = await store.get_e2e_manifest(SERVICE)
+    try:
+        owner = await store.get_e2e_manifest(SERVICE)
+    except Exception as exc:
+        raise _do_error("manifest_read", exc) from None
     fingerprints = _targets(env)
     if phase == "prepare":
         _check(not owner or not owner.get("dirty"), "environment_dirty")
@@ -345,12 +376,12 @@ async def _phase(env, store, run_id, phase, invoke):
         await calendar_token(env)
         owner = {"kind": SERVICE, "version": 1, "dirty": True, "run_id": run_id,
                  "stage": "preparing", "stages": {}, "resource_fingerprints": fingerprints}
-        await store.put_e2e_manifest(SERVICE, owner)
+        await _save_owner(store, owner)
 
         async def save_anchor(anchor_id):
             assert owner is not None
             owner["anchor_id"] = anchor_id
-            await store.put_e2e_manifest(SERVICE, owner)
+            await _save_owner(store, owner)
 
         owner["internal_db"], owner["external_db"] = await prepare_notion(env, run_id, save_anchor)
         owner.update(await seed_calendar(env, run_id))
@@ -369,7 +400,7 @@ async def _phase(env, store, run_id, phase, invoke):
             except Exception:
                 failed = True
         _check(not failed, "cleanup_incomplete")
-        await store.put_e2e_manifest(SERVICE, {
+        await _save_owner(store, {
             "kind": SERVICE, "version": 1, "dirty": False, "last_run_id": run_id, "stage": phase,
             "outcome": "passed" if owner["stage"] == "rollover" else "failed_clean",
             "stages": {**owner["stages"], f"{SERVICE}_{phase}": 200},
@@ -385,26 +416,61 @@ async def _phase(env, store, run_id, phase, invoke):
         await _test_phase(phase, env, store, owner, invoke)
     owner["stage"] = phase
     owner["stages"][f"{SERVICE}_{phase}"] = 200
-    await store.put_e2e_manifest(SERVICE, owner)
+    await _save_owner(store, owner)
+
+
+async def _acquire_control(store: StateStore, control: str):
+    try:
+        stub = store.env.SYNC_COORDINATOR.getByName("e2e:schedule-features-control")
+    except Exception as exc:
+        raise _do_error("control_stub", exc) from None
+    if stub is None:
+        raise _do_error("control_stub")
+
+    try:
+        lock = await store._sync_do_rpc(stub, "acquire", {"owner": control, "ttl_seconds": 300})
+    except Exception as exc:
+        raise _do_error("control_acquire", exc) from None
+    if isinstance(lock, dict) and lock.get("ok") is True and lock.get("owner") == control:
+        return stub
+    if isinstance(lock, dict) and lock.get("ok") is False and lock.get("locked") is True:
+        return None
+    raise _do_error("control_acquire")
+
+
+async def _release_control(store: StateStore, stub, control: str) -> None:
+    try:
+        released = await store._sync_do_rpc(stub, "release", {"owner": control})
+    except Exception as exc:
+        raise _do_error("control_release", exc) from None
+    if not isinstance(released, dict) or released.get("ok") is not True:
+        raise _do_error("control_release")
 
 
 async def run_schedule_features(env, run_id, phase, invoke):
     store = StateStore(env)
-    stub = env.SYNC_COORDINATOR.getByName("e2e:schedule-features-control")
     control = f"{run_id}-{uuid4().hex}"
     result = {"ok": True, "stage": phase, "run_id": run_id, "dirty": phase != "cleanup"}
-    lock = await store._sync_do_rpc(stub, "acquire", {"owner": control, "ttl_seconds": 300})
-    if not isinstance(lock, dict) or lock.get("ok") is not True:
+    try:
+        stub = await _acquire_control(store, control)
+    except ScheduleCheckError as exc:
+        return {**result, "ok": False, "error": str(exc), "dirty": True}
+    if stub is None:
         return {**result, "ok": False, "error": "schedule_features_busy"}
     try:
         await asyncio.wait_for(_phase(env, store, run_id, phase, invoke), timeout=150)
-        return result
-    except (ScheduleCheckError, RuntimeError) as exc:
+    except RuntimeError as exc:
         code = str(exc)
         if not re.fullmatch(r"schedule_(?:features|notion|stage)_[a-z0-9_]{1,70}", code):
             code = "schedule_features_probe_failed"
-        return {**result, "ok": False, "error": code, "dirty": True}
+        result.update(ok=False, error=code, dirty=True)
     except Exception:
-        return {**result, "ok": False, "error": "schedule_features_probe_failed", "dirty": True}
+        result.update(ok=False, error="schedule_features_probe_failed", dirty=True)
     finally:
-        await store._sync_do_rpc(stub, "release", {"owner": control})
+        try:
+            await _release_control(store, stub, control)
+        except ScheduleCheckError as exc:
+            # 解放失敗はログに残し、再試行を禁止する所有権エラーなどを上書きしない。
+            result.update(ok=False, dirty=True)
+            result.setdefault("error", str(exc))
+    return result

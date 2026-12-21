@@ -163,6 +163,20 @@ MCPは `trigger_sync(scenario="discord_kv", sync_phase="prepare" / "resume")` �
 
 日程変更のシナリオは、ステージングの Notion 内部 DB に作るテストページの下に内部・公開 DB を用意する。試験所有の親シリーズに限って内部公開とステージングのリマインド用チャンネルを指定する。本番の設定 DO は使わない。日程変更通知を Discord API から読み戻し、同じイベントの作成通知への返信であることを照合する。参加表明用の Bot の ✅ は作成通知だけに付くことを確認する。前日通知と翌日切り替えは、対象予定と検証時刻を渡して通常の判定処理を呼び、外部 API への反映を読み戻す。翌日の切り替えは、日程変更後の開始時刻（日本時間）の1秒前と到達時を検証する。
 
+日程変更の Durable Object（DO）障害は、次の固定コードで区別する。
+
+| エラーコード | 失敗した処理 |
+| --- | --- |
+| `schedule_features_control_stub_failed` | 制御用 DO の stub 取得 |
+| `schedule_features_control_acquire_failed` | ロック取得、または取得応答の所有者確認 |
+| `schedule_features_manifest_read_failed` | 所有情報の読み取り |
+| `schedule_features_manifest_write_failed` | 所有情報の保存 |
+| `schedule_features_control_release_failed` | ロック解放 |
+
+`schedule_features_busy` は DO が競合を明示した場合だけ返す。ロック取得の応答が不明な場合や所有者が一致しない場合は、処理を進めず、取得の再送も強制解放もしない。
+
+HTTP 409 の `error` は MCP の監査 JSONL と run manifest の `operations` に残る。先に所有権不一致などが発生した後で解放にも失敗した場合は、最初のエラーを返す。解放失敗を含む DO の診断は、Workers Logs に固定コードと例外分類だけを出力する。失敗応答の `dirty=true` だけでは資源の作成や所有を示さない。回収判断には `/admin/e2e/status` の所有 run と `dirty`、`stage` を照合する。
+
 書き込みモードは、各 `seed_fixture`、`trigger_sync`、または所有資源限定の `trigger_job` の監査開始記録がある service / scenario だけを run ID 付きで cleanup する。実行 CLI 内の cleanup に加え、workflow の `always()` step でも一時失敗を最大3回再試行する。所有権不一致、旧 manifest、対象 fingerprint 不一致は再試行せず、他 run の資源を削除しない。
 
 実行前に `e2e` Environment に Secret 5件が設定済みで、variableが0件であることを値を表示せず確認する。Worker URLとそのfingerprintもActionsログでマスクするためSecretとして扱う。設定helperは同名の旧variableがあればSecret登録後に削除する。Google、Discord、Notion の実行時 Secret は Cloudflare Worker だけに保持し、GitHub Actions へ複製しない。

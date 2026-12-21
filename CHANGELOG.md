@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.12.1...v0.13.0) (2026-12-21)
+
+
+### Features
+
+* **calendar:** 繰り返し予定の公開・Discord通知設定と外部DBの整理プレビューを追加する ([13e8867](https://github.com/ichipiro/IE_Event_Bot/commit/13e886722e7e9103b5d44456d14650adf118a725))
+* **calendar:** 繰り返し予定の公開・Discord通知設定と外部DBの整理プレビューを追加する ([c47ff39](https://github.com/ichipiro/IE_Event_Bot/commit/c47ff3935a7c772361d7c00e3768eb97576f7dcc))
+
 ## [0.12.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.12.0...v0.12.1) (2026-12-21)
 
 

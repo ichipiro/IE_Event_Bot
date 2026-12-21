@@ -265,13 +265,15 @@ Google 認証ソースの優先順:
 - 例: `NOTION_PROP_DATE=開始日時` を設定すると、同期時の日付書き込み先が `開始日時` プロパティになる
 
 ### 7.7 Q&A / リマインド
-- `NOTION_QA_ID`: Q&A 通知対象の Notion DB ID
+- `NOTION_QA_ID`: Bot の接続に共有した Q&A 元データベースの ID（URL の `?v=` 以降のビュー ID ではありません）
 - `QA_CHANNEL_ID`: 未回答更新を通知する Discord チャンネル ID
 - `EVENT_CREATE_CHANNEL_ID`: Discord で新規イベント作成が観測されたときに通知するチャンネル ID
 - `EVENT_CREATE_ROLE_ID`: イベント作成通知時にメンションするロール ID
 - `REMINDER_CHANNEL_ID`: 前日リマインド送信先チャンネル ID
 - `REMINDER_ROLE_ID`: リマインド時にメンションするロール ID
 - `REGULAR_MEETING_CHANNEL_ID`: 名前に「定例会」を含む Discord イベントの通知先チャンネル ID
+
+Q&A の初回実行時、参照 DB の変更時、旧キャッシュからの移行時は、既存の質問を Discord に通知しません。質問番号の補完後に一覧を最後まで取得できた時点で、各ページの更新日時を記録します。以降は新規・更新された未回答の質問だけを通知します。一覧取得に失敗しても前回の記録は消えません。
 
 `REGULAR_MEETING_CHANNEL_ID` を設定すると、定例会の両通知はこのチャンネルを優先します。未設定・空文字・空白のみの場合は、作成通知は `EVENT_CREATE_CHANNEL_ID`、前日リマインドは `REMINDER_CHANNEL_ID` を使います。メンションするロールは、それぞれ既存の `EVENT_CREATE_ROLE_ID`、`REMINDER_ROLE_ID` を使います。
 

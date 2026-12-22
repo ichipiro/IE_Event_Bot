@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from workers import Response, WorkerEntrypoint
 
+import meeting_migration as migration
 from discord_notion_sync import run_discord_notion_poll_sync
 from google_auth import describe_google_auth_sources, set_google_access_token
 from google_apply_sync import apply_google_events
@@ -114,6 +115,15 @@ class Default(WorkerEntrypoint):
         if path == "/admin/history-backfill":
             return await self._history_backfill(request, method, state)
         
+        if path in migration.CONTROL:
+            return await migration.control(self, request, path, method)
+        if path in migration.WRITERS and migration.enabled(self.env):
+            if not self._authorized(request):
+                return Response("unauthorized", status=401)
+            phase = await migration.phase(self.env)
+            if phase != "running" and not (phase == "ready" and path in migration.FULL_SYNC):
+                return _json_response({"ok": False, "error": "meeting_migration_hold"}, 503)
+
         # 手動同期の入口
         if path in ("/sync/all", "/gcal/sync"):
             if not self._authorized(request):
@@ -157,6 +167,8 @@ class Default(WorkerEntrypoint):
             if not self._authorized(request):
                 return Response("unauthorized", status=401)
             include_checks = self._to_bool_query(parsed_url.query, "include_checks")
+            if include_checks and await migration.phase(self.env) not in ("off", "running"):
+                return _json_response({"ok": False, "error": "meeting_migration_hold"}, 503)
             status_payload = await self._migration_status(state, include_checks=include_checks)
             return _json_response(status_payload, status=200)
 
@@ -201,6 +213,8 @@ class Default(WorkerEntrypoint):
             if getattr(self.env, "SYNC_COORDINATOR", None) is not None:
                 from google_webhook_queue import enqueue
                 return await enqueue(self.env, request)
+            if migration.enabled(self.env):
+                return Response("webhook unavailable", status=503)
             return await self._handle_gcal_webhook(request, state)
 
         if path == "/discord/interactions":
@@ -212,6 +226,9 @@ class Default(WorkerEntrypoint):
             return _json_response(payload, status=status)
 
         if path == "/calendar":
+            # 旧版では件名で非表示だった外部行を、設定照合前の公開画面に出さない。
+            if await migration.phase(self.env) not in ("off", "running"):
+                return Response("unavailable", status=503, headers={"cache-control": "no-store"})
             from discord_calendar_web import serve_calendar_web
 
             return await serve_calendar_web(self.env, request, method=method)
@@ -234,9 +251,9 @@ class Default(WorkerEntrypoint):
         if path == "/jobs/reminder":
             if not self._authorized(request):
                 return Response("unauthorized", status=401)
-            detail = _detail_dict(
-                await run_day_before_reminder_job(self.env, state, return_detail=True)
-            )
+            detail = _detail_dict(await self._run_reminder(state))
+            if migration.enabled(self.env) and not detail.get("ok"):
+                return _json_response(detail, 503)
             payload = await _save_job_result(state, "job_reminder", {"mode": "native", **detail})
             return _json_response(payload, status=200 if payload.get("ok") else 500)
 
@@ -260,14 +277,16 @@ class Default(WorkerEntrypoint):
                 return Response("unauthorized", status=401)
             sync_response = await self._run_sync_dispatch(request, state, source="jobs")
             sync_ok = int(sync_response.status) < 300
+            if migration.enabled(self.env) and not sync_ok:
+                return sync_response
             qa_detail = _detail_dict(
                 await run_qa_notification_job(self.env, state, return_detail=True)
             )
             qa_ok = bool(qa_detail.get("ok"))
-            reminder_detail = _detail_dict(
-                await run_day_before_reminder_job(self.env, state, return_detail=True)
-            )
+            reminder_detail = _detail_dict(await self._run_reminder(state))
             reminder_ok = bool(reminder_detail.get("ok"))
+            if migration.enabled(self.env) and not reminder_ok:
+                return _json_response(reminder_detail, 503)
             cleanup_detail = _detail_dict(
                 await run_auto_clean_job(self.env, state, return_detail=True)
             )
@@ -312,6 +331,9 @@ class Default(WorkerEntrypoint):
         実行結果を配列で返す。
         controller, env, ctx は Workers の scheduled handler で渡される引数。
         """
+        phase = await migration.phase(self.env)
+        if phase == "hold":
+            return []
         # 全体同期を実行するかどうか
         run_sync = _bool_env(getattr(self.env, "CRON_ENABLE_SYNC", "true"), default=True)
         # Discord -> Notion のポーリング同期を実行するかどうか
@@ -348,10 +370,17 @@ class Default(WorkerEntrypoint):
                     "status": int(sync_response.status),
                 }
             )
+            if phase != "off" and int(sync_response.status) >= 300:
+                return results
+        if phase == "ready":
+            # 初回反映の完了を確認してから、次の起動で通知等を再開する。
+            return results
         if run_discord_notion_sync:
             result, _ = await self._run_discord_sync(StateStore(self.env), source="cron-discord-notion")
             result["path"] = "/sync/discord-notion"
             results.append(result)
+            if phase != "off" and not result.get("ok"):
+                return results
         if run_watch_ensure:
             watch_result = _detail_dict(await ensure_watch_active(self.env, StateStore(self.env)))
             watch_result["path"] = "/admin/gcal/watch/ensure"
@@ -372,13 +401,10 @@ class Default(WorkerEntrypoint):
             ok = bool(payload.get("ok"))
             results.append({"ok": ok, "path": "/jobs/qa-check", "status": 200 if ok else 500})
         if run_reminder:
-            reminder_detail = _detail_dict(
-                await run_day_before_reminder_job(
-                    self.env,
-                    StateStore(self.env),
-                    return_detail=True,
-                )
-            )
+            reminder_detail = _detail_dict(await self._run_reminder(StateStore(self.env)))
+            if phase != "off" and not reminder_detail.get("ok"):
+                results.append({"ok": False, "path": "/jobs/reminder", "status": 503})
+                return results
             payload = await _save_job_result(
                 StateStore(self.env), "job_reminder", {"mode": "native", "source": "cron", **reminder_detail},
             )
@@ -399,6 +425,26 @@ class Default(WorkerEntrypoint):
             results.append({"ok": ok, "path": "/jobs/cleanup", "status": 200 if ok else 500})
         return results
 
+    async def _run_reminder(self, state):
+        if not migration.enabled(self.env):
+            return await run_day_before_reminder_job(self.env, state, return_detail=True)
+        # 移行中はreminder_cacheも同期と同じ照合対象に含める。
+        lock = await self._acquire_sync_lock(source="meeting-reminder")
+        owner = lock.get("owner")
+        if lock.get("ok") is not True or not owner:
+            return {"ok": False, "error": "meeting_lock_unavailable"}
+        try:
+            state = await migration.load_approved(self, owner)
+            detail = await state.run_reminder()
+            await migration.finish(state, owner)
+            return detail
+        except migration.MigrationBlocked as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "meeting_reminder_failed"}
+        finally:
+            await self._release_sync_lock(owner)
+
     async def _handle_gcal_webhook(
         self,
         request,
@@ -417,6 +463,8 @@ class Default(WorkerEntrypoint):
         if token_status:
             return Response("unauthorized", status=401)
 
+        if await migration.phase(self.env) == "hold":
+            return Response("sync unavailable", status=503)
         claim = None
         finished = False
         try:
@@ -480,6 +528,8 @@ class Default(WorkerEntrypoint):
             return Response("not found", status=404, headers={"cache-control": "no-store"})
         if method != "POST":
             return history_response(self.env, {"ok": False, "error": "method_not_allowed"}, 405)
+        if await migration.phase(self.env) not in ("off", "running"):
+            return history_response(self.env, {"ok": False, "error": "meeting_migration_hold"}, 503)
         params = await read_history_request(request)
         if params is None:
             return history_response(self.env, {"ok": False, "error": "invalid_history_request"}, 400)
@@ -568,6 +618,8 @@ class Default(WorkerEntrypoint):
                 {"ttl_seconds": lock_ttl_seconds} if lock_ttl_seconds is not None else {}
             ))
             if not acquired.get("ok"):
+                if migration.enabled(self.env):
+                    return _json_response({"ok": False, "error": "meeting_lock_unavailable"}, 503)
                 return _json_response(
                     {
                         "ok": True,
@@ -594,6 +646,13 @@ class Default(WorkerEntrypoint):
                         status=503 if source == "webhook" else 200,
                     )
             mode = self._sync_all_mode()
+            if migration.enabled(self.env):
+                state = await migration.load_approved(self, lock_owner, full=True)
+                if state.initial:
+                    await state.run_initial()
+                    await migration.finish(state, lock_owner, full=True)
+                    return _json_response({"ok": True, "mode": mode, "source": source, "phase": "running"})
+                await state.start_writes()
             notion_schedule = None
 
             async def check_owner():
@@ -618,6 +677,10 @@ class Default(WorkerEntrypoint):
                 selected_applier = google_applier or apply_google_events
                 recurring_state = google_result.get("recurring_state")
                 apply_options = {}
+                if isinstance(state, migration.MigrationState):
+                    await state.check_updates(google_result, notion_schedule.confirmed_events if notion_schedule else {})
+                    apply_options["verify_page"] = state.verify_page
+                    apply_options["discord_syncer"] = state.sync_discord
                 if google_applier is None:
                     # 差分適用だけで重複窓を管理する。明示的な再適用は対象外。
                     apply_options["delta_cursor"] = google_result.get("next_updated_min")
@@ -654,7 +717,12 @@ class Default(WorkerEntrypoint):
                     await state.set_sync_updated_min(next_cursor)
             await self._require_sync_owner(lock_owner)
             discord_result = {"ok": True, "skipped": True}
-            if _bool_env(getattr(run_env, "SYNC_ALL_INCLUDE_DISCORD_NOTION", "false")):
+            if isinstance(state, migration.MigrationState):
+                # 作成応答を失ったDiscord予定を、対応表のない通常予定として逆同期させない。
+                if not google_result.get("ok") or not apply_result.get("ok") or (notion_schedule and notion_schedule.errors):
+                    raise migration.MigrationBlocked("meeting_sync_failed")
+                discord_result = await state.run_poll()
+            elif _bool_env(getattr(run_env, "SYNC_ALL_INCLUDE_DISCORD_NOTION", "false")):
                 discord_result = await (discord_runner or run_discord_notion_poll_sync)(run_env, state)
             await self._require_sync_owner(lock_owner)
             # 全体成功判定
@@ -667,8 +735,11 @@ class Default(WorkerEntrypoint):
             if notion_schedule is not None:
                 schedule_detail["notion_schedule"] = notion_schedule.detail()
                 ok = ok and not notion_schedule.errors
-            # 成功時に最終同期時刻を保存
-            if ok and state.enabled():
+            if isinstance(state, migration.MigrationState):
+                if not ok:
+                    raise migration.MigrationBlocked("meeting_sync_failed")
+                await migration.finish(state, lock_owner, full=True)
+            elif ok and state.enabled():
                 await state.set_sync_last_epoch_now()
             await self._require_sync_owner(lock_owner)
             if state.enabled():
@@ -683,6 +754,8 @@ class Default(WorkerEntrypoint):
                         **schedule_detail,
                     },
                 )
+            if isinstance(state, migration.MigrationState):
+                return _json_response({"ok": True, "mode": mode, "source": source, "phase": "running"})
             return _json_response(
                 {
                     "ok": ok,
@@ -695,8 +768,14 @@ class Default(WorkerEntrypoint):
                 },
                 status=200 if ok else 500,
             )
+        except migration.MigrationBlocked as exc:
+            return _json_response({"ok": False, "error": str(exc)}, status=503)
         except SyncLockLost:
             return _json_response({"ok": False, "error": "sync_lock_lost"}, status=409)
+        except Exception:
+            if not migration.enabled(self.env):
+                raise
+            return _json_response({"ok": False, "error": "meeting_sync_unavailable"}, 503)
         # ロック解除
         finally:
             if lock_owner:
@@ -715,15 +794,29 @@ class Default(WorkerEntrypoint):
                 return {"ok": False, "error": "sync_lock_unavailable"}, 503
             owner = acquired.get("owner")
         try:
-            result = _detail_dict(await (poll_runner or run_discord_notion_poll_sync)(self.env, state))
+            if migration.enabled(self.env):
+                state = await migration.load_approved(self, owner)
+                await state.start_writes()
+                result = _detail_dict(await state.run_poll())
+            else:
+                result = _detail_dict(await (poll_runner or run_discord_notion_poll_sync)(self.env, state))
             await self._require_sync_owner(owner)
+            if isinstance(state, migration.MigrationState) and result.get("ok") is not True:
+                raise migration.MigrationBlocked("meeting_sync_failed")
+            await migration.finish(state, owner)
             if source == "cron-discord-notion":
                 result["path"] = "/sync/discord-notion"
             if state.enabled():
                 await state.set_last_result("sync_discord_notion", result)
             return result, 200 if result.get("ok") else 500
+        except migration.MigrationBlocked as exc:
+            return {"ok": False, "error": str(exc)}, 503
         except SyncLockLost:
             return {"ok": False, "error": "sync_lock_lost"}, 409
+        except Exception:
+            if not migration.enabled(self.env):
+                raise
+            return {"ok": False, "error": "meeting_sync_unavailable"}, 503
         finally:
             if owner:
                 await self._release_sync_lock(owner)
@@ -772,6 +865,7 @@ class Default(WorkerEntrypoint):
                 stub,
                 {
                     "action": "acquire",
+                    **({"migration": migration.session(self.env)} if migration.enabled(self.env) else {}),
                     "owner": owner,
                     "ttl_seconds": self._sync_lock_ttl_seconds() if ttl_seconds is None else max(10.0, float(ttl_seconds)),
                 },
@@ -780,6 +874,8 @@ class Default(WorkerEntrypoint):
             data = self._decode_do_rpc(result)
             if not data.get("ok"):
                 return {"ok": False, "status": 409 if data.get("locked") else 503, **data}
+            if migration.enabled(self.env) and (data.get("ok") is not True or data.get("owner") != owner):
+                return {"ok": False, "status": 503}
             return {"ok": True, "owner": data.get("owner") or owner}
         except Exception as exc:
             error_type = type(exc).__name__

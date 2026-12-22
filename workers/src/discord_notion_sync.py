@@ -11,7 +11,7 @@ from workers import fetch as _runtime_fetch
 
 from discord_retry_state import merge_retry_ops, snapshot_with_pending, split_snapshot
 from event_notifications import creation_channel
-from event_settings import EventOptions, SeriesRule, SettingsError, discord_series, settings_enabled
+from event_settings import EventOptions, MeetingDelivery, SeriesRule, SettingsError, discord_series, settings_enabled
 from external_events import publication_allowed
 from google_auth import get_google_access_token
 from google_apply_sync import _parse_google_event_times, page_id_to_fill
@@ -31,14 +31,16 @@ _DISCORD_USER_AGENT = "DiscordBot (https://github.com/lycanthr0pes/IE_Event_Bot_
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
     opts = options or {}
     try:
-        return await _runtime_fetch(
+        request = _runtime_fetch(
             url,
             method=opts.get("method"),
             headers=opts.get("headers"),
             body=opts.get("body"),
         )
     except TypeError:
-        return await _runtime_fetch(url, opts)
+        request = _runtime_fetch(url, opts)
+    # 引数形式の違いだけを吸収し、送信後の例外で再度POSTしない。
+    return await request
 
 """
 Discord Scheduled Events の一覧をポーリングし、前回スナップショットとの差分を
@@ -502,8 +504,10 @@ async def _discord_send_message(
         f"/channels/{channel_id}/messages",
         payload=payload,
     )
-    message_id = str((result or {}).get("id") or "").strip()
-    return message_id or None
+    if (not 200 <= _status < 300 or not isinstance(result, dict) or not isinstance(result.get("id"), str)
+            or result.get("channel_id", channel_id) != channel_id):
+        return None
+    return result["id"].strip() or None
 
 
 async def _discord_add_reaction(env, channel_id: str, message_id: str, emoji: str) -> bool:
@@ -760,7 +764,7 @@ def _build_event_created_message(env, event: dict, *, rescheduled: bool = False)
 
 async def _notify_discord_event_created(
     env, event: dict, *, delivery: dict | None = None, options: EventOptions = EventOptions(),
-    send_message=None, add_reaction=None,
+    send_message=None, add_reaction=None, strict_reply: bool = False,
 ) -> bool:
     """イベントの作成・日程変更を Discord へ通知する。"""
     rescheduled = (delivery or {}).get("kind") == "rescheduled"
@@ -791,6 +795,8 @@ async def _notify_discord_event_created(
         }
     if rescheduled and (reply_to := (delivery or {}).get("reply_to")):
         send_options["reply_to"] = reply_to
+    if rescheduled and strict_reply:
+        send_options["require_reply"] = True
     send = send_message or _discord_send_message
     message_id = await send(
         env,
@@ -807,6 +813,41 @@ async def _notify_discord_event_created(
         delivery["message_id"] = message_id
     # 参加表明用の✅リアクションを付与する
     return await react(env, channel_id, message_id, "✅")
+
+
+async def _notify_meeting(env, state: StateStore, event: dict, rule: SeriesRule, delivery: dict,
+                          confirmations: list[tuple[SeriesRule, str, str, str]]) -> bool:
+    """送信前にDOで着手を記録する。応答不明・KV保存失敗では自動再送しない。"""
+    meeting = rule.meeting
+    if not meeting or meeting.posting or not delivery.get("schedule"):
+        return False
+    channel = delivery["channel_id"]
+    reply = delivery.get("reply_to")
+    if delivery.get("message_id"):
+        # 投稿済みならリアクションだけを再試行する。
+        if meeting.original != MeetingDelivery.fingerprint([channel, delivery["message_id"]]):
+            return False
+        return await _notify_discord_event_created(env, event, delivery=delivery, options=rule.options)
+    if delivery.get("kind") == "rescheduled" and not reply:
+        return False
+    original = MeetingDelivery.fingerprint([channel, reply]) if reply else ""
+    schedule = MeetingDelivery.fingerprint(delivery["schedule"])
+    if original != meeting.original:
+        return False
+    if reply and schedule == meeting.schedule:
+        # KVだけが古い。同じ元投稿・日程への通知はDOで確定済み。
+        return True
+    try:
+        claim = await state.start_meeting_post(rule, original, schedule)
+        sent = await _notify_discord_event_created(env, event, delivery=delivery, options=rule.options, strict_reply=True)
+    except Exception:
+        # RPCやPOSTの応答を読めなかった場合も、専用先の残件を残す。
+        return False
+    if not reply and delivery.get("message_id"):
+        original = MeetingDelivery.fingerprint([channel, delivery["message_id"]])
+    if sent or delivery.get("message_id"):
+        confirmations.append((rule, claim, original, schedule))
+    return sent
 
 
 def _google_sync_enabled(env) -> bool:
@@ -1222,15 +1263,22 @@ async def _apply_discord_event_diff(
         previous_snapshot = {}
 
     creation_notices: dict = {}
-    previous_snapshot, snapshot_ops = split_snapshot(previous_snapshot, creation_notices=creation_notices)
+    previous_missing: dict[str, str] = {}
+    previous_snapshot, snapshot_ops = split_snapshot(
+        previous_snapshot, creation_notices=creation_notices, missing=previous_missing,
+    )
+    retired: set[str] = set()
     try:
-        selected_google, known_google, rules = await discord_series(env, state)
+        selected_google, known_google, rules = await discord_series(env, state, retired=retired, missing=previous_missing)
     except SettingsError as exc:
         return {"ok": False, "error": str(exc), "processed_changes": 0}
     # 取り下げ済みのIDは、古いsnapshotや再試行キューからの逆同期にも使わない。
     withdrawn = {eid for eid, rule in rules.items() if not rule.options.discord}
     for eid in withdrawn:
         current_events.pop(eid, None)
+        if eid in retired and rules[eid].meeting and eid not in previous_snapshot:
+            # 古い未選出台帳でも、新しい紐付けの初回掲載を消費しない。
+            current_snapshot.pop(eid, None)
         if eid in current_snapshot:
             # 削除失敗後に登録を再開しても、残った同一予定を新規扱いしない。
             previous_snapshot[eid] = current_snapshot[eid]
@@ -1244,12 +1292,15 @@ async def _apply_discord_event_diff(
         # 1回の実行内で token を使い回し、外部呼び出し回数を抑える。
         google_token = await get_google_access_token(env, state)
 
-    # スナップショット比較
+    # 一覧に一度も現れていない初回登録は、過去の指紋を作らず初出を待つ。
+    absent = selected_google.keys() - current_snapshot.keys() - withdrawn - retired
+    missing = {eid: selected_google[eid] for eid in absent if eid in previous_snapshot
+               and _should_treat_missing_event_as_delete(previous_snapshot[eid])}
     created_ids = [eid for eid in current_snapshot.keys() if eid not in previous_snapshot]
     deleted_ids = [
         eid
         for eid in previous_snapshot.keys()
-        if eid not in current_snapshot
+        if eid not in current_snapshot and eid not in missing
         and _should_treat_missing_event_as_delete(previous_snapshot.get(eid))
     ]
     updated_ids = [
@@ -1275,13 +1326,16 @@ async def _apply_discord_event_diff(
 
     queued_ops = merge_retry_ops(
         [op for op in snapshot_ops if op["id"] not in withdrawn],
-        [op for op in queued_ops if isinstance(op, dict) and op.get("id") not in withdrawn],
+        # 古いdeleteで、選出中の回についてsnapshotに残る通知を隠さない。
+        [op for op in queued_ops if isinstance(op, dict) and op.get("id") not in withdrawn
+         and not (op.get("op") == "delete" and op.get("id") in absent)],
     )
 
     # 変更対象IDを重複なくまとめる
     merged_ids = []
     seen_ids = set()
     queued_by_id = {}
+    held_ops = []
     # まず残りキューから探す
     for op in queued_ops:
         if not isinstance(op, dict):
@@ -1290,6 +1344,12 @@ async def _apply_discord_event_diff(
         if not event_id or event_id in seen_ids:
             continue
         seen_ids.add(event_id)
+        if (event_id in absent and op.get("op") in ("notify", "upsert")
+                and _should_treat_missing_event_as_delete(previous_snapshot.get(event_id))):
+            # 一方のKVしか見えない場合も、残件をdeleteに置き換えず処理枠の外で待つ。
+            missing[event_id] = selected_google[event_id]
+            held_ops.append(op)
+            continue
         merged_ids.append(event_id)
         queued_by_id[event_id] = op
     # 登録された全イベントIDから探す
@@ -1298,6 +1358,12 @@ async def _apply_discord_event_diff(
             continue
         seen_ids.add(event_id)
         merged_ids.append(event_id)
+
+    for eid in created_ids:
+        meeting = rules[eid].meeting if eid in rules else None
+        if meeting and meeting.original and not queued_by_id.get(eid, {}).get("notification"):
+            # 移行時に元投稿が確認済みなら、指紋消失を新規登録とみなさない。
+            return {"ok": False, "error": "meeting_snapshot_missing", "processed_changes": 0}
 
     try:
         notion_sources = await _notion_notice_sources(env, state, current_events, previous_snapshot, selected_google)
@@ -1327,10 +1393,13 @@ async def _apply_discord_event_diff(
                 _validate_notice(notification)
             rule = rules.get(event_id, SeriesRule())
             channel_id = creation_channel(env, rule.options)
-            # 旧専用チャンネルの残件も、廃止した宛先や別チャンネルへ再送しない。
+            # 古い作成待ちより同じ宛先の投稿記録を優先し、リアクションと日程変更は区別する。
+            original = creation_notices.get(event_id, {})
             obsolete = notification is not None and (
                 notification.get("settings_revision", 0) != rule.notice_revision
                 or (settings_enabled(env) and notification["channel_id"] != channel_id)
+                or (event_id in selected_google and not notification.get("message_id")
+                    and notification.get("kind") != "rescheduled" and original.get("channel_id") == channel_id)
             )
             if obsolete:
                 notification = None
@@ -1367,6 +1436,7 @@ async def _apply_discord_event_diff(
     remaining_ops = merged_ops[max_changes:]
     processed_count = 0
     retry_ops = []
+    confirmations: list[tuple[SeriesRule, str, str, str]] = []
 
     # 今回対象の操作を1件ずつ処理
     for op in target_ops:
@@ -1402,15 +1472,19 @@ async def _apply_discord_event_diff(
                 errors.append(f"upsert_failed:{event_id}")
                 retry_ops.append(op)
             elif "notification" in op:
-                notify = notify_runner or _notify_discord_event_created
                 delivery = op["notification"]
                 original = creation_notices.get(event_id)
                 is_rescheduled = delivery.get("kind") == "rescheduled"
                 if (is_rescheduled and not delivery.get("reply_to")
                         and original and delivery["channel_id"] == original["channel_id"]):
                     delivery["reply_to"] = original["message_id"]
-                notify_options = {"options": rules[event_id].options} if event_id in rules and not notify_runner else {}
-                notified = await notify(env, event, delivery=delivery, **notify_options)
+                rule = rules.get(event_id, SeriesRule())
+                if notify_runner:
+                    notified = await notify_runner(env, event, delivery=delivery)
+                elif rule.meeting:
+                    notified = await _notify_meeting(env, state, event, rule, delivery, confirmations)
+                else:
+                    notified = await _notify_discord_event_created(env, event, delivery=delivery, options=rule.options)
                 original_id = delivery.get("reply_to" if is_rescheduled else "message_id")
                 if original_id:
                     creation_notices.setdefault(event_id, {"channel_id": delivery["channel_id"], "message_id": original_id})
@@ -1439,16 +1513,22 @@ async def _apply_discord_event_diff(
                 errors.append(f"delete_failed:{event_id}")
                 retry_ops.append({"op": "delete", "id": event_id})
 
-    pending_changes = len(retry_ops) + len(remaining_ops)
+    pending = retry_ops + remaining_ops + held_ops
 
     if state.enabled():
         # queue保存に失敗したときは旧snapshotから差分を再検出できるようにする。
-        await state.put_json_if_changed(queue_key, retry_ops + remaining_ops)
+        await state.put_json_if_changed(queue_key, pending)
         await state.set_discord_snapshot(
             snapshot_with_pending(
-                current_snapshot, previous_snapshot, retry_ops + remaining_ops, creation_notices=creation_notices,
+                current_snapshot, previous_snapshot, pending, creation_notices=creation_notices, missing=missing,
             )
         )
+        for rule, claim, original_hash, schedule_hash in confirmations:
+            try:
+                await state.finish_meeting_post(rule, claim, original_hash, schedule_hash)
+            except SettingsError:
+                had_error = True
+                errors.append("meeting_delivery_unconfirmed")
         # 通知の残件はqueueとsnapshotに保存したので、元の印を取り込む必要はない。
         for key in notion_sources.values():
             await state.put_json_if_changed(key, None)
@@ -1459,7 +1539,8 @@ async def _apply_discord_event_diff(
         "updated": len(updated_ids),
         "deleted": len(deleted_ids),
         "processed_changes": processed_count,
-        "pending_changes": pending_changes,
+        "pending_changes": len(pending),
+        "missing_selected": len(missing),
         "max_changes_per_run": max_changes,
         "error_count": len(errors),
         "errors": errors[:20],

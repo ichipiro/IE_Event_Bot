@@ -7,7 +7,10 @@ from copy import deepcopy
 import pytest
 
 import discord_notion_sync as sync
+import jobs
 from discord_retry_state import split_snapshot
+from event_settings import EventOptions
+from tests.fakes import make_sync_coordinator_namespace
 from state import StateStore
 from tests.conftest import Response
 from tests.test_discord_notification_retry import QUEUE, poll, prepare
@@ -77,6 +80,24 @@ def test_schedule_change_replies_once_in_original_channel_after_rename(monkeypat
     assert calls["post"][1]["allowed_mentions"] == {
         "parse": [], "roles": ["role"], "replied_user": False,
     }
+
+
+@pytest.mark.parametrize("with_original", [True, False])
+def test_private_series_without_migration_keeps_normal_reply_policy(monkeypatch, with_original):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    env.EVENT_SETTINGS_ENABLED = "true"
+    env.SYNC_COORDINATOR = make_sync_coordinator_namespace()
+    state = StateStore(env)
+    asyncio.run(state.save_series_rule("google-series", 0, EventOptions(public=False, creation_channel="321")))
+    assert poll(env)["ok"]
+    if not with_original:
+        observed, _ = split_snapshot(asyncio.run(state.get_discord_snapshot()))
+        asyncio.run(state.set_discord_snapshot(observed))
+    change_schedule(events[0])
+    assert poll(env)["ok"]
+    assert calls["post_channels"] == ["321", "321"]
+    expected = {"message_id": "message-1", "fail_if_not_exists": False} if with_original else None
+    assert calls["post"][-1].get("message_reference") == expected
 
 
 def test_change_without_saved_creation_message_still_notifies(monkeypatch):
@@ -209,6 +230,176 @@ def test_selected_google_occurrence_missing_from_discord_does_not_delete_google(
     assert api.pages == before_pages
     assert not any(method == "DELETE" and "googleapis.com" in url
                    for method, url, _ in api.requests)
+
+
+@pytest.mark.parametrize("rescheduled", [False, True])
+def test_reappearing_selection_keeps_original_without_reposting(monkeypatch, rescheduled):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    event = events.pop()
+    for _ in range(2):
+        result = poll(env)
+        assert result["deleted"] == result["processed_changes"] == 0
+        assert result["missing_selected"] == 1
+        saved = asyncio.run(StateStore(env).get_discord_snapshot())
+        assert json.loads(saved[event["id"]])["_creation_notice"]["message_id"] == "message-1"
+    if rescheduled:
+        change_schedule(event)
+    events.append(event)
+    assert poll(env)["created"] == 0
+    assert poll(env)["processed_changes"] == 0
+    assert not calls["delete"] and len(calls["reaction"]) == 1
+    assert len(calls["post"]) == (2 if rescheduled else 1)
+    if rescheduled:
+        assert calls["post"][-1]["message_reference"]["message_id"] == "message-1"
+
+
+@pytest.mark.parametrize("failure", ["post", "reaction", "change", "following"])
+@pytest.mark.parametrize("lost", [None, QUEUE, "discord:snapshot"])
+def test_selected_gap_preserves_pending_without_using_change_budget(monkeypatch, failure, lost):
+    env, events, calls, failures = prepare_recurring(monkeypatch)
+    env.DISCORD_NOTION_MAX_CHANGES_PER_RUN = "1"
+    if failure == "change":
+        assert poll(env)["ok"]
+        change_schedule(events[0])
+        failures["post"] = 1
+    elif failure == "following":
+        failures["reaction"] = 2
+        assert poll(env)["pending_changes"] == 1
+        change_schedule(events[0])
+    else:
+        failures[failure] = 1
+    assert poll(env)["pending_changes"] == 1
+    saved = json.loads(env.STATE_KV.data[QUEUE])
+    if lost:
+        del env.STATE_KV.data[lost]
+    event = events.pop()
+    events.append({"id": "single", "name": "交流会", "status": 1})
+    gap = poll(env)
+    assert calls["upsert"] == ["single"] and not calls["delete"]
+    assert gap["pending_changes"] == 1 and gap["deleted"] == 0
+    assert json.loads(env.STATE_KV.data[QUEUE]) == saved
+    assert split_snapshot(asyncio.run(StateStore(env).get_discord_snapshot()))[1] == saved
+    before = deepcopy(calls)
+    assert poll(env)["processed_changes"] == 0 and calls == before
+    events.append(event)
+    assert poll(env)["pending_changes"] == int(failure == "following")
+    assert poll(env)["pending_changes"] == 0
+    if failure in ("change", "following"):
+        assert calls["post"][-1]["message_reference"]["message_id"] == "message-1"
+    if failure == "reaction":
+        assert calls["post"] == before["post"]
+
+
+def test_stale_delete_cannot_discard_pending_reply_during_gap(monkeypatch):
+    env, events, calls, failures = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    change_schedule(events[0])
+    failures["post"] = 1
+    assert poll(env)["pending_changes"] == 1
+    event = events.pop()
+    kv = env.STATE_KV.data
+    pending = json.loads(kv[QUEUE])
+    kv[QUEUE] = json.dumps([{"id": event["id"], "op": "delete"}])
+
+    assert poll(env)["processed_changes"] == 0
+    assert json.loads(kv[QUEUE]) == pending
+    events.append(event)
+    assert poll(env)["pending_changes"] == 0
+    assert len(calls["post"]) == 3 and calls["post"][-1] == calls["post"][-2]
+
+
+@pytest.mark.parametrize("rescheduled", [False, True])
+def test_stale_creation_retry_cannot_repost_after_gap(monkeypatch, rescheduled):
+    env, events, calls, failures = prepare_recurring(monkeypatch)
+    failures["post"] = 1
+    assert poll(env)["pending_changes"] == 1
+    kv = env.STATE_KV.data
+    stale = kv[QUEUE]
+    assert poll(env)["pending_changes"] == 0
+    event = events.pop()
+    kv[QUEUE] = stale
+    assert poll(env)["missing_selected"] == 1
+    if rescheduled:
+        change_schedule(event)
+    events.append(event)
+
+    assert poll(env)["pending_changes"] == 0
+    assert len(calls["post"]) == 2 + int(rescheduled) and len(calls["reaction"]) == 1
+    if rescheduled:
+        assert calls["post"][-1]["message_reference"]["message_id"] == "message-2"
+
+
+@pytest.mark.parametrize("key", ["sync:google_recurring", "map:gcal_discord"])
+def test_gap_is_not_a_deletion_when_index_is_unavailable(monkeypatch, key):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    event = events.pop()
+    assert poll(env)["missing_selected"] == 1
+    kv = env.STATE_KV.data
+    snapshot = kv["discord:snapshot"]
+    index = kv.pop(key)
+    assert not poll(env)["ok"]
+    change_schedule(event)
+    events.append(event)
+    assert not poll(env)["ok"]
+    assert not calls["delete"] and not calls["upsert"] and kv["discord:snapshot"] == snapshot
+    kv[key] = index
+    assert poll(env)["ok"] and len(calls["post"]) == 2
+    assert calls["post"][-1]["message_reference"]["message_id"] == "message-1"
+
+
+def test_first_listing_after_registration_still_creates_once(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    event = events.pop()
+    assert poll(env)["ok"] and not asyncio.run(StateStore(env).get_discord_snapshot())
+    events.append(event)
+    assert poll(env)["created"] == 1 and poll(env)["created"] == 0
+    assert len(calls["post"]) == 1
+
+
+def test_gap_ends_on_completion_or_selection_change(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    event = events.pop()
+    assert poll(env)["deleted"] == 0
+    events.append({**event, "status": 3})
+    assert poll(env)["ok"]
+    events.clear()
+    assert poll(env)["deleted"] == 0 and not calls["delete"]
+    assert not asyncio.run(StateStore(env).get_discord_snapshot())
+    events.append(event)
+    assert poll(env)["ok"]
+    events.clear()
+    assert poll(env)["deleted"] == 0
+    select_occurrence(env, selected_id="next-occurrence")
+    assert poll(env)["deleted"] == 1 and calls["delete"] == [event["id"]]
+
+
+def test_reminder_waits_for_poll_to_reconcile_reappearing_event(monkeypatch):
+    from datetime import datetime, timedelta
+
+    env, events, _, _ = prepare_recurring(monkeypatch)
+    env.EVENT_SETTINGS_ENABLED = "true"
+    env.SYNC_COORDINATOR = make_sync_coordinator_namespace()
+    env.REMINDER_CHANNEL_ID, env.REMINDER_ROLE_ID = "301", "401"
+    asyncio.run(StateStore(env).save_series_rule("google-series", 0, EventOptions(reminder_channel="201")))
+    assert poll(env)["ok"]
+    event = events.pop()
+    assert poll(env)["ok"]
+    events.append(event)
+    sent = []
+
+    async def send(_env, channel, *_args, **_kwargs):
+        sent.append(channel)
+        return True
+
+    def remind():
+        now = datetime.fromisoformat(event["scheduled_start_time"]) - timedelta(days=1)
+        return asyncio.run(jobs._run_reminder_events(env, StateStore(env), events, now_utc=now, send_message=send))
+
+    assert remind() and not sent and "reminder_cache" not in env.STATE_KV.data
+    assert poll(env)["ok"] and remind() and remind() and sent == ["201"]
 
 
 def test_end_time_only_change_is_visible_in_schedule_notice(monkeypatch):

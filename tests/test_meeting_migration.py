@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 import discord_calendar_registration
+import discord_notion_sync
+import google_apply_sync
 import google_auth
 import google_webhook_queue as queue
 import jobs
@@ -1454,6 +1456,432 @@ def test_missing_selected_meeting_does_not_erase_reply_target(scenario, path):
     result = _request(s.worker, path)
     assert s.worker.env.STATE_KV.data[_SNAPSHOT] == snapshot
     assert result.status == 503 and s.phase() == "busy" and len(s.messages) == 1
+
+
+def test_missing_ordinary_selection_also_stops_migration_poll(monkeypatch):
+    s = MigrationScenario(monkeypatch, mixed=True)
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    kv = s.worker.env.STATE_KV.data
+    before = kv[_SNAPSHOT]
+    del s.discord[json.loads(kv["map:gcal_discord"])["public"]]
+    assert _request(s.worker, "/sync/discord-notion").status == 503
+    assert s.phase() == "busy" and kv[_SNAPSHOT] == before
+
+
+@pytest.fixture
+def migrated(scenario):
+    s = scenario
+    env = s.worker.env
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    assert s.resume(s.check(), _COMPLETE).status == 200
+    del env.MEETING_MIGRATION_EXPECTED, env.MEETING_MIGRATION_START
+    return s
+
+
+def test_missing_legacy_snapshot_is_not_first_registration(migrated):
+    s = migrated
+    env = s.worker.env
+    env.STATE_KV.data[_SNAPSHOT] = "{}"
+    assert _request(s.worker, "/sync/discord-notion").status == 500
+    assert len(s.messages) == 1 and env.STATE_KV.data[_SNAPSHOT] == "{}"
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_missing_event_patch_failure_does_not_recreate_or_lose_reply(migrated, monkeypatch, status):
+    s = migrated
+    event = s.discord.pop(_EVENT)
+    s.edit_date()
+    discord = s.discord_api
+    attempts = []
+
+    def fail_patch(method, path, body):
+        if method == "PATCH" and path == recurring.DISCORD_EVENTS_PATH + "/" + _EVENT:
+            attempts.append(path)
+            return recurring.response({}, status)
+        return discord(method, path, body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "discord_api", fail_patch)
+        code, detail = s.manual()
+        assert code == 500 and detail["google_apply"]["pending_events"] == 1
+        assert detail["discord_notion"]["missing_selected"] == 1
+        assert len(attempts) == 1 and not s.discord and len(s.messages) == 1
+    s.discord[_EVENT] = event
+    s.run_manual()
+    assert list(s.discord) == [_EVENT] and len(s.messages) == 2
+    assert s.messages[-1]["channel"] == _PRIVATE
+    assert s.messages[-1]["message_reference"] == {"message_id": "message-1", "fail_if_not_exists": True}
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_google_cancellation_or_registration_off_retires_a_gap(migrated, cancelled):
+    s = migrated
+    s.discord.clear()
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    if cancelled:
+        s.google_changes = [{"id": _SERIES, "status": "cancelled"}]
+    else:
+        change(s, discord=False)
+    s.run_manual()
+    assert not json.loads(s.worker.env.STATE_KV.data[_SNAPSHOT])
+    assert len(s.messages) == 1 and s.deletes == [_EVENT]
+    if not cancelled:
+        change(s, discord=True)
+        s.run_manual()
+        s.run_manual()
+        assert list(s.discord) == ["discord-2"]
+        assert [message["channel"] for message in s.messages] == [_PRIVATE, _PRIVATE]
+        assert "message_reference" not in s.messages[-1]
+
+
+def test_confirmed_change_is_not_queued_again_when_snapshot_lags(migrated):
+    s = migrated
+    kv = s.worker.env.STATE_KV.data
+    old = kv[_SNAPSHOT]
+    s.discord[_EVENT]["scheduled_start_time"] = "2099-04-13T01:15:00Z"
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    current = kv[_SNAPSHOT]
+    s.restart()
+    kv[_SNAPSHOT] = old
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    assert kv[_SNAPSHOT] == current and not json.loads(kv[_QUEUE]) and len(s.messages) == 2
+
+
+@pytest.mark.parametrize("status", [3, 4])
+def test_inactive_meeting_does_not_start_a_reminder(migrated, status):
+    s = migrated
+    env = s.worker.env
+    state = StateStore(env)
+    event = {**s.discord[_EVENT], "status": status}
+    now = datetime(2099, 4, 12, 0, 55, tzinfo=timezone.utc)
+    assert asyncio.run(jobs._run_reminder_events(env, state, [event], now_utc=now))
+    assert len(s.messages) == 1 and "reminder_cache" not in env.STATE_KV.data
+    meeting = asyncio.run(state.get_series_rules())[_SERIES].meeting
+    assert meeting is not None and not meeting.reminder_started
+
+
+def test_reminder_cannot_bypass_missing_legacy_snapshot(migrated):
+    s = migrated
+    env = s.worker.env
+    env.STATE_KV.data[_SNAPSHOT] = "{}"
+    now = datetime(2099, 4, 12, 0, 55, tzinfo=timezone.utc)
+    result = asyncio.run(jobs._run_reminder_events(
+        env, StateStore(env), list(s.discord.values()), now_utc=now, return_detail=True,
+    ))
+    assert isinstance(result, dict) and not result["ok"]
+    assert len(s.messages) == 1 and "reminder_cache" not in env.STATE_KV.data
+
+
+@pytest.mark.parametrize("problem", ["lost", "wrong_id", "wrong_projection"])
+def test_unconfirmed_registration_cannot_be_published_after_migration(migrated, monkeypatch, problem):
+    s = migrated
+    s.discord[_EVENT]["status"] = 3
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    discord = s.discord_api
+    snapshot = s.worker.env.STATE_KV.data[_SNAPSHOT]
+
+    def lost_ack(method, path, body):
+        result = discord(method, path, body)
+        if method == "POST" and path == recurring.DISCORD_EVENTS_PATH:
+            if problem == "wrong_id":
+                return recurring.response({"id": "other"})
+            if problem == "wrong_projection":
+                s.discord["discord-2"]["name"] = "別の予定"
+            else:
+                return recurring.response({}, 503)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "discord_api", lost_ack)
+        status, _ = s.manual()
+    assert len(s.messages) == 1 and not active(s, "public-db") and status == 500
+    s.restart()
+    assert _request(s.worker, "/sync/discord-notion").status == 500
+    assert _request(s.worker, "/jobs/reminder").status == 500
+    assert s.manual()[0] == 500
+    assert s.discord_serial == 2 and len(s.messages) == 1 and not active(s, "public-db")
+    assert s.worker.env.STATE_KV.data[_SNAPSHOT] == snapshot
+
+
+@pytest.mark.parametrize("during_migration", [False, True])
+def test_retired_meeting_returning_after_a_gap_cannot_use_public_defaults(scenario, monkeypatch, during_migration):
+    s = scenario
+    env = s.worker.env
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    if not during_migration:
+        assert s.resume(s.check(), _COMPLETE).status == 200
+        del env.MEETING_MIGRATION_EXPECTED, env.MEETING_MIGRATION_START
+        event = s.discord.pop(_EVENT)
+        assert _request(s.worker, "/sync/discord-notion").status == 200
+    else:
+        s.discord[_EVENT]["status"] = 3
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    s.run_manual()
+    if during_migration:
+        event = s.discord.pop(_EVENT)
+        assert _request(s.worker, "/sync/discord-notion").status == 200
+        api = s.discord_api
+
+        def with_new_original(method, path, body):
+            if method == "GET" and path == "/api/v10/channels/201/messages/message-2":
+                return recurring.response({**s.original, "id": "message-2", "content": s.messages[-1]["content"]})
+            return api(method, path, body)
+
+        monkeypatch.setattr(s, "discord_api", with_new_original)
+        s.restart()
+        assert s.resume(s.check(), _COMPLETE).status == 200
+        del env.MEETING_MIGRATION_EXPECTED, env.MEETING_MIGRATION_START
+    assert [post["channel"] for post in s.messages] == [_PRIVATE, _PRIVATE]
+    s.discord[_EVENT] = {**event, "status": 1, "name": "改名済み", "scheduled_start_time": "2099-04-15T04:05:00Z",
+                         "scheduled_end_time": "2099-04-15T05:05:00Z"}
+    s.restart()
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    env = s.worker.env
+    assert asyncio.run(jobs._run_reminder_events(env, StateStore(env), list(s.discord.values()), now_utc=s.now))
+    assert [post["channel"] for post in s.messages] == [_PRIVATE, _PRIVATE]
+    assert not active(s, "public-db") and "reminder_cache" not in env.STATE_KV.data
+
+
+def test_unselected_last_meeting_cannot_notify_after_discord_delay(migrated):
+    s = migrated
+    env = s.worker.env
+    s.instances = {"first": s.instances["first"]}
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    s.discord[_EVENT].update(scheduled_start_time="2099-04-15T04:05:00Z", scheduled_end_time="2099-04-15T05:05:00Z")
+    s.run_manual()
+    assert not json.loads(env.STATE_KV.data[RECURRING_STATE_KEY])["series"][_SERIES]["selected_id"]
+    assert asyncio.run(jobs._run_reminder_events(env, StateStore(env), list(s.discord.values()), now_utc=s.now))
+    assert len(s.messages) == 1 and "reminder_cache" not in env.STATE_KV.data
+
+
+@pytest.mark.parametrize("empty_selection", [False, True])
+def test_stale_indexes_after_rollover_cannot_consume_first_listing(migrated, monkeypatch, empty_selection):
+    s = migrated
+    env = s.worker.env
+    kv = env.STATE_KV.data
+    keys = (RECURRING_STATE_KEY, "map:gcal_discord")
+    previous = {key: kv[key] for key in keys}
+    s.discord[_EVENT]["status"] = 3
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    discord = s.discord_api
+
+    def lagging_list(method, path, body):
+        if method == "GET" and path == recurring.DISCORD_EVENTS_PATH:
+            return recurring.response([s.discord[_EVENT]])
+        return discord(method, path, body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "discord_api", lagging_list)
+        s.run_manual()
+    current = {key: kv[key] for key in keys}
+    assert s.discord_serial == 2 and len(s.messages) == 1
+    kv.update(previous)
+    if empty_selection:
+        _change_json(s, RECURRING_STATE_KEY, lambda row: row["series"][_SERIES].update(
+            selected_id="", schedule=None, content_hash="",
+        ))
+    s.restart()
+    assert _request(s.worker, "/sync/discord-notion").status == (200 if empty_selection else 500)
+    assert "discord-2" not in json.loads(kv[_SNAPSHOT]) and len(s.messages) == 1
+    kv.update(current)
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    assert [message["channel"] for message in s.messages] == [_PRIVATE, _PRIVATE]
+
+
+def test_retired_meeting_cannot_be_edited_as_a_single_from_notion(migrated):
+    s = migrated
+    s.discord[_EVENT]["status"] = 3
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    s.run_manual()
+    s.edit_date()
+    del s.instances["first"]["recurringEventId"]
+    s.google_changes = [s.instances["first"]]
+    assert s.manual()[0] == 500
+    assert not s.schedule_patches and not active(s, "public-db")
+    assert schedule_notice_key("page-1") not in s.worker.env.STATE_KV.data
+
+
+def test_public_calendar_hides_retired_meeting_by_either_link(migrated, monkeypatch):
+    from tests.test_notion_calendar_data import _INTERNAL_DB, _PUBLIC_DB, _mock_pages, _page, _read
+
+    s = migrated
+    s.discord[_EVENT]["status"] = 3
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+    s.run_manual()
+    s.restart()
+    env = s.worker.env
+    env.NOTION_EVENT_ID, env.NOTION_EVENT_INTERNAL_ID = _PUBLIC_DB, _INTERNAL_DB
+    rows = [_page(n, title, "2099-04-13") for n, title in enumerate(("改名済み", "旧形式", "公開講座"), 1)]
+    rows[0]["properties"]["GoogleイベントID"] = {"rich_text": [{"plain_text": "first"}]}
+    rows[1]["properties"]["メッセージID"] = {"rich_text": [{"plain_text": _EVENT}]}
+    _mock_pages(monkeypatch, {"results": rows, "has_more": False})
+    assert [item.title for item in _read(env, 2099, 4)[13]] == ["公開講座"]
+
+
+@pytest.mark.parametrize("kind", ["single", "split", "queue"])
+def test_migrated_series_cannot_become_an_unclassified_public_event(migrated, kind):
+    s = migrated
+    env = s.worker.env
+    event = {**s.instances["first"], "summary": "改名後の講座"}
+    if kind == "split":
+        event.update(id="split", recurringEventId="other")
+    else:
+        del event["recurringEventId"]
+        if kind == "single":
+            event["id"] = _SERIES
+    if kind == "queue":
+        env.STATE_KV.data["sync:google_apply_queue"] = json.dumps([event])
+    else:
+        s.google_changes = [event]
+    before = _observed(s)
+    assert s.manual()[0] == 500
+    assert not active(s, "public-db") and _observed(s)[1:] == before[1:]
+    for key in (RECURRING_STATE_KEY, "sync:updated_min", "sync:google_apply_queue"):
+        assert env.STATE_KV.data[key] == before[0][key]
+
+
+def test_migrated_discord_update_cannot_rebind_to_a_different_id(migrated, monkeypatch):
+    s = migrated
+    s.edit_date()
+    api = s.discord_api
+
+    def wrong_target(method, path, body):
+        if method == "PATCH" and path == recurring.DISCORD_EVENTS_PATH + "/" + _EVENT:
+            return recurring.response({"id": "other"})
+        return api(method, path, body)
+
+    monkeypatch.setattr(s, "discord_api", wrong_target)
+    assert s.manual()[0] == 500
+    state = StateStore(s.worker.env)
+    assert asyncio.run(state.get_series_rules())[_SERIES].discord_id == _EVENT
+    assert asyncio.run(state.get_gcal_discord_map()) == {"first": _EVENT}
+    assert len(s.messages) == 1 and not active(s, "public-db")
+
+
+@pytest.mark.parametrize("module", [jobs, discord_notion_sync, google_apply_sync])
+def test_transport_error_after_discord_post_does_not_repeat_request(monkeypatch, module):
+    attempts = []
+
+    async def lost_response(*args, **kwargs):
+        attempts.append(1)
+        raise TypeError("response lost")
+
+    monkeypatch.setattr(module, "_runtime_fetch", lost_response)
+    with pytest.raises(TypeError, match="response lost"):
+        asyncio.run(module.fetch("https://discord.com/api/v10/channels/201/messages", {"method": "POST"}))
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("kind", ["creation", "reminder", "change"])
+def test_unconfirmed_post_after_migration_survives_loss_of_both_kv_records(migrated, monkeypatch, kind):
+    s = migrated
+    env = s.worker.env
+    discord = s.discord_api
+    previous = {key: env.STATE_KV.data[key] for key in (_SNAPSHOT, _QUEUE)}
+    path = "/sync/discord-notion"
+    if kind == "reminder":
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2099, 4, 12, 0, 55, tzinfo=timezone.utc).astimezone(tz)
+
+        monkeypatch.setattr(jobs, "datetime", Clock)
+        path = "/jobs/reminder"
+    elif kind == "creation":
+        s.discord[_EVENT]["status"] = 3
+        s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+        path = "/sync/all"
+    else:
+        s.discord[_EVENT]["scheduled_start_time"] = "2099-04-13T01:15:00Z"
+
+    def ambiguous(method, target, body):
+        result = discord(method, target, body)
+        if method == "POST" and target.endswith("/messages"):
+            return recurring.response({}, 503)
+        return result
+
+    monkeypatch.setattr(s, "discord_api", ambiguous)
+    assert _request(s.worker, path).status == 500 and len(s.messages) == 2
+    s.restart()
+    env.STATE_KV.data.update(previous)
+    assert _request(s.worker, path).status == 500
+    assert len(s.messages) == 2 and "reminder_cache" not in env.STATE_KV.data
+
+
+def test_confirmed_private_replies_release_guard_only_after_snapshot_saved(migrated, monkeypatch):
+    s = migrated
+    event = s.discord[_EVENT]
+    for minute in (10, 15):
+        event["scheduled_start_time"] = f"2099-04-13T01:{minute}:00Z"
+        assert _request(s.worker, "/sync/discord-notion").status == 200
+    assert len(s.messages) == 3
+    kv = s.worker.env.STATE_KV
+    put = kv.put
+
+    async def fail(key, value):
+        if key == _SNAPSHOT:
+            raise RuntimeError("lost snapshot")
+        await put(key, value)
+
+    event["scheduled_start_time"] = "2099-04-13T01:20:00Z"
+    with monkeypatch.context() as patch:
+        patch.setattr(kv, "put", fail)
+        with pytest.raises(RuntimeError, match="lost snapshot"):
+            _request(s.worker, "/sync/discord-notion")
+    s.restart()
+    assert _request(s.worker, "/sync/discord-notion").status == 500
+    assert len(s.messages) == 4
+
+
+@pytest.mark.parametrize("failure", ["missing", "deleted", "ack", "unavailable", "ok"])
+def test_private_reply_is_still_protected_after_migration(migrated, monkeypatch, failure):
+    s = migrated
+    env = s.worker.env
+    if failure == "missing":
+        def remove_original(snapshot):
+            event = json.loads(snapshot[_EVENT])
+            del event["_creation_notice"]
+            snapshot[_EVENT] = json.dumps(event, ensure_ascii=False, sort_keys=True)
+
+        _change_json(s, _SNAPSHOT, remove_original)
+    event = s.discord.pop(_EVENT)
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    event["scheduled_start_time"] = "2099-04-13T01:15:00Z"
+    s.discord[_EVENT] = event
+    attempts = []
+    api = s.discord_api
+
+    def discord(method, path, body):
+        if method == "POST" and path.endswith("/messages"):
+            attempts.append(body)
+            if failure == "deleted":
+                return recurring.response({}, 400)
+            if failure in ("ack", "unavailable"):
+                api(method, path, body)
+                return recurring.response({}, 200 if failure == "ack" else 503)
+        return api(method, path, body)
+
+    monkeypatch.setattr(s, "discord_api", discord)
+    result = _request(s.worker, "/sync/discord-notion")
+    assert result.status == (200 if failure == "ok" else 500)
+    if failure == "missing":
+        assert not attempts
+    else:
+        assert attempts[0]["message_reference"] == {"message_id": "message-1", "fail_if_not_exists": True}
+    if failure != "ok":
+        pending = json.loads(env.STATE_KV.data[_QUEUE])[0]["notification"]
+        assert pending["kind"] == "rescheduled" and pending["channel_id"] == _PRIVATE
+    if failure in ("ack", "unavailable"):
+        s.restart()
+        assert _request(s.worker, "/sync/discord-notion").status == 500
+        assert len(attempts) == 1
+    assert all(message["channel"] == _PRIVATE for message in s.messages)
 
 
 @pytest.mark.parametrize("path", ["/sync/all", "/sync/discord-notion"])

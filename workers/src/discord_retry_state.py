@@ -5,9 +5,12 @@ from copy import deepcopy
 
 PENDING_FIELD = "_pending_sync"
 CREATION_NOTICE_FIELD = "_creation_notice"
+MISSING_FIELD = "_missing_selected"
 
 
-def split_snapshot(snapshot: dict, *, creation_notices: dict | None = None) -> tuple[dict, list]:
+def split_snapshot(
+    snapshot: dict, *, creation_notices: dict | None = None, missing: dict[str, str] | None = None,
+) -> tuple[dict, list]:
     """保存済みの通知と残件を、イベントの指紋から取り除く。"""
     observed, pending = dict(snapshot), []
     for event_id, text in snapshot.items():
@@ -15,8 +18,14 @@ def split_snapshot(snapshot: dict, *, creation_notices: dict | None = None) -> t
             value = json.loads(text)
         except (TypeError, ValueError):
             continue  # 旧形式の扱いは通常の差分判定へ委ねる。
-        if not isinstance(value, dict) or (CREATION_NOTICE_FIELD not in value and PENDING_FIELD not in value):
+        if not isinstance(value, dict) or not (value.keys() & {CREATION_NOTICE_FIELD, PENDING_FIELD, MISSING_FIELD}):
             continue
+        if MISSING_FIELD in value:
+            google_id = value.pop(MISSING_FIELD)
+            if not isinstance(google_id, str) or not google_id.strip() or value.get("id") != event_id:
+                raise RuntimeError("discord_snapshot_missing_invalid")
+            if missing is not None:
+                missing[event_id] = google_id
         if CREATION_NOTICE_FIELD in value:
             notice = value.pop(CREATION_NOTICE_FIELD)
             if (value.get("id") != event_id or not isinstance(notice, dict)
@@ -106,12 +115,18 @@ def merge_retry_ops(snapshot_ops: list, queue_ops: list) -> list:
 
 def snapshot_with_pending(
     current: dict, previous: dict, pending: list, *, creation_notices: dict | None = None,
+    missing: dict[str, str] | None = None,
 ) -> dict:
     """指紋と作成通知、未処理の操作を1回のKV putにまとめる。"""
     snapshot = dict(current)
+    for event_id, google_id in (missing or {}).items():
+        # queueだけ届いた場合も、初めて一覧に載る予定と区別する。日時や投稿IDは推測しない。
+        held: dict = json.loads(previous[event_id]) if event_id in previous else {"id": event_id}
+        held[MISSING_FIELD] = google_id
+        snapshot[event_id] = json.dumps(held, sort_keys=True, ensure_ascii=False)
     for event_id, notice in (creation_notices or {}).items():
-        if event_id in current:
-            value = json.loads(current[event_id])
+        if event_id in snapshot:
+            value = json.loads(snapshot[event_id])
             value[CREATION_NOTICE_FIELD] = notice
             snapshot[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
     for op in pending:

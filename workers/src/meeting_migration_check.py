@@ -8,14 +8,15 @@ from urllib.parse import quote
 
 import google_apply_sync as google
 from discord_notion_sync import (
-    _discord_api_request, _discord_event_url, _event_location, _fingerprint,
+    _discord_api_request, _discord_event_url, _fingerprint,
     _list_discord_scheduled_events, _only_completed_change,
 )
 from discord_retry_state import split_snapshot
 from event_settings import EventOptions, SeriesRule, selected_binding, settings_scope
 from google_auth import get_google_access_token
+from google_calendar_sync import ended_series_evidence
 from google_event_content import google_content_hash
-from google_recurring import RECURRING_STATE_KEY, prepare_recurring_state
+from google_recurring import RECURRING_STATE_KEY, check_ended_changes, prepare_recurring_state
 from google_schedule_update import google_schedule, read_google_schedule_event, requested_schedule
 from google_webhook_queue import MAX_PENDING, queue_name
 from notion_schedule_store import read_schedule_baseline, schedule_confirmed_date, schedule_notice_key
@@ -175,13 +176,7 @@ def verify_discord(env, events: list, snapshot: dict) -> dict:
 
 
 def check_projection(env, event: dict, current: dict) -> None:
-    payload = google._build_discord_payload(env, event)
-    # 通常の差分判定は終了不明を開始の1時間後で補うが、移行では現物の両端が必要。
-    if (not payload or str(current.get("status")) != "1"
-            or any(google._parse_rfc3339(current.get(key)) != google._parse_rfc3339(payload[key])
-                   for key in ("scheduled_start_time", "scheduled_end_time"))
-            or payload["name"] != current["name"] or payload["description"] != (current.get("description") or "")
-            or _event_location(payload) != _event_location(current)):
+    if not google._matches_discord_projection(env, event, current):
         raise MigrationBlocked("meeting_discord_mismatch")
 
 
@@ -201,8 +196,12 @@ async def check_poll(state, events: list[dict]) -> list[dict]:
                                         for did, event in live.items())):
         raise MigrationBlocked("meeting_discord_mismatch")
     series = (await state.get_json(RECURRING_STATE_KEY))["series"]
-    private = set()
+    mapping = await state.get_gcal_discord_map()
+    if any(row["selected_id"] and mapping.get(row["selected_id"]) not in live for row in series.values()):
+        raise MigrationBlocked("meeting_discord_mismatch")
+    private, retired = set(), set()
     for sid, rule in (await state.get_series_rules()).items():
+        retired.update(did for _, did in rule.retired)
         if series.get(sid, {}).get("selected_id") == rule.google_id:
             # 一覧の一時欠落を削除とみなすと、復帰時に作成通知と返信先を失う。
             if rule.discord_id not in live:
@@ -217,9 +216,9 @@ async def check_poll(state, events: list[dict]) -> list[dict]:
     for did, event in live.items():
         if did in private:
             continue
-        if notices.get(did, {}).get("channel_id") == channel:
+        if did in retired or notices.get(did, {}).get("channel_id") == channel:
             # Discordだけ延期済みなら差分がなくても、未完了の旧回が共通リマインダーに回る。
-            if not _only_completed_change(snapshot[did], event):
+            if not _only_completed_change(snapshot.get(did), event):
                 raise MigrationBlocked("meeting_discord_mismatch")
         elif "定例会" in str(event.get("name") or ""):
             raise MigrationBlocked("meeting_unclassified_series")
@@ -282,19 +281,28 @@ def check_origin(event: dict, series: dict, rules: dict[str, SeriesRule]) -> Non
         if sid == private_sid:
             if origin or (event.get("status") != "cancelled" and event.get("iCalUID") != uid):
                 raise MigrationBlocked("meeting_google_mismatch")
-        elif event["id"] == rule.google_id or origin == rule.discord_id or event.get("iCalUID") == uid:
+        elif (event["id"] in (private_sid, rule.google_id) or origin == rule.discord_id or event.get("iCalUID") == uid
+              or any(event["id"] == gid or origin == did for gid, did in rule.retired)):
             raise MigrationBlocked("meeting_selection_changed")
     if sid not in rules and "定例会" in str(event.get("summary") or ""):
         raise MigrationBlocked("meeting_unclassified_series")
 
 
-async def check_batch(state, result: dict) -> list[dict]:
+async def check_batch(state, result: dict, ended: dict[str, tuple[str, str]]) -> list[dict]:
     """選出回以外で除外できるのは、同じ同期先に同じ版を反映済みの単発だけ。"""
     previous = (await state.get_json(RECURRING_STATE_KEY))["series"]
     current = (result.get("recurring_state") or {}).get("series", {})
     if not result.get("ok") or not result.get("next_updated_min") or current.keys() != previous.keys():
         raise MigrationBlocked("meeting_selection_changed")
     _check_raw_delta(result["raw_items"], previous, current)
+    for sid, (proof, title) in ended.items():
+        entry = current[sid]
+        if (entry["selected_id"] or entry["ical_uid"] != previous[sid]["ical_uid"]
+                or entry.get("projection") != [True, True, 0]):
+            raise MigrationBlocked("meeting_selection_changed")
+        # 初回と保存中断からの復旧で、同じ台帳を構築する。過去の対応表は変更しない。
+        entry.update(ended_proof=proof, title=title)
+    check_ended_changes(current, result["raw_items"])
     scope = google._applied_scope(
         state.env, recurring=True, track_notion_schedule=google._env_bool(state.env, "NOTION_SCHEDULE_REQUESTS_ENABLED", False),
     )
@@ -314,12 +322,37 @@ async def check_batch(state, result: dict) -> list[dict]:
         if any(current[sid].get(key) != previous[sid][key] for key in ("selected_id", "content_hash", "ical_uid")):
             raise MigrationBlocked("meeting_selection_changed")
         selected.append(event)
-    if len(selected) != len(previous) or {event["recurringEventId"] for event in selected} != previous.keys():
+    active = previous.keys() - ended.keys()
+    if len(selected) != len(active) or {event["recurringEventId"] for event in selected} != active:
         raise MigrationBlocked("meeting_selection_changed")
     return selected
 
 
-async def inspect_legacy(state, *, projected: bool = False) -> dict:
+def _ended_candidates(env, series: dict, rules: dict, projected: bool) -> list[str]:
+    """未選出は原則停止。通常系列と個別確認した集合だけを現物照合へ進める。"""
+    candidates = []
+    for sid, row in series.items():
+        if ("projection" in row) != projected or ("ended_proof" in row) != (projected and not row["selected_id"]):
+            raise MigrationBlocked("meeting_unclassified_series")
+        if row["selected_id"]:
+            continue
+        if (sid in rules or row.get("schedule", {}) is not None or row["content_hash"]
+                or "定例会" in str(row.get("title") or "") or not row["ical_uid"].strip()
+                or (projected and row["projection"] != [True, True, 0])):
+            raise MigrationBlocked("meeting_unclassified_series")
+        candidates.append(sid)
+    review = getattr(env, "MEETING_MIGRATION_ENDED", None)
+    if candidates:
+        identities = [[sid, series[sid]["ical_uid"]] for sid in sorted(candidates)]
+        if (len({row["ical_uid"] for row in series.values()}) != len(series)
+                or review != digest([settings_scope(env), identities])):
+            raise MigrationBlocked("meeting_unclassified_series")
+    elif isinstance(review, str):
+        raise MigrationBlocked("meeting_unclassified_series")
+    return candidates
+
+
+async def inspect_legacy(state, *, projected: bool = False) -> tuple[dict, dict[str, tuple[str, str]]]:
     env = state.env
     registry = await state.get_json(RECURRING_STATE_KEY)
     calendar = env.GOOGLE_CALENDAR_ID
@@ -330,13 +363,13 @@ async def inspect_legacy(state, *, projected: bool = False) -> dict:
     if len(series) > int(getattr(env, "GOOGLE_APPLY_MAX_EVENTS_PER_RUN", "10")):
         raise MigrationBlocked("meeting_batch_limit")
     notices = {}
-    snapshot, pending = split_snapshot(await state.get_discord_snapshot(), creation_notices=notices)
-    if (pending or any(entry.get("apply_pending") for entry in series.values())
+    missing: dict[str, str] = {}
+    snapshot, pending = split_snapshot(await state.get_discord_snapshot(), creation_notices=notices, missing=missing)
+    if (missing or pending or any(entry.get("apply_pending") for entry in series.values())
             or await state.get_json("sync:discord_notion_queue") != [] or await state.get_json("sync:google_apply_queue") != []):
         raise MigrationBlocked("meeting_sync_pending")
-    if any(("projection" in row) != projected or not row["selected_id"] for row in series.values()):
-        raise MigrationBlocked("meeting_unclassified_series")
     rules = await state.get_series_rules()
+    candidates = _ended_candidates(env, series, rules, projected)
     mapping = await state.get_gcal_discord_map()
     notion = await state.get_gcal_notion_map()
     for page in notion["internal"].values():
@@ -351,6 +384,8 @@ async def inspect_legacy(state, *, projected: bool = False) -> dict:
     selected = {}
     private = set(rules)
     for sid, entry in series.items():
+        if sid in candidates:
+            continue
         binding = selected_binding(entry, mapping)
         did = binding["discord_id"]
         if not did or did not in snapshot:
@@ -380,7 +415,17 @@ async def inspect_legacy(state, *, projected: bool = False) -> dict:
     token = await get_google_access_token(env, StateStore(None))
     if not token:
         raise MigrationBlocked("meeting_google_unavailable")
+    ended = {}
+    for sid in candidates:
+        entry = series[sid]
+        proof, title, occurrences = await ended_series_evidence(calendar, token, sid, entry["ical_uid"])
+        if ((projected and entry["ended_proof"] != proof)
+                or any(mapping.get(gid) in live or gid in selected.values() for gid in occurrences | {sid})):
+            raise MigrationBlocked("meeting_end_changed")
+        ended[sid] = (proof, title)
     for sid, entry in series.items():
+        if sid in ended:
+            continue
         gid = entry["selected_id"]
         did = mapping[gid]
         event = await read_google_schedule_event(env, token, gid, sid)
@@ -391,4 +436,4 @@ async def inspect_legacy(state, *, projected: bool = False) -> dict:
         await _check_original(env, notices.get(did, {}), did, channel if sid in private else env.EVENT_CREATE_CHANNEL_ID)
         await check_notion(state, notion, gid, did, entry["schedule"], private=sid in private)
     _check_window(env, list(live.values()), cache, selected, projected=projected)
-    return {"selected": len(series), "private": len(private)}
+    return {"selected": len(selected), "private": len(private), "ended": len(ended)}, ended

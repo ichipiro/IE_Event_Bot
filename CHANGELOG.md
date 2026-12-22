@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.1...v0.13.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **sync:** 旧定例会の移行時に外部掲載と誤通知を防ぐ ([4864b24](https://github.com/ichipiro/IE_Event_Bot/commit/4864b24cf6f339d633df4daa50465ffcca723eb7))
+* **sync:** 旧定例会の移行時に外部掲載と誤通知を防ぐ ([cb8bd2f](https://github.com/ichipiro/IE_Event_Bot/commit/cb8bd2fd3a505d9c1d5e77dafcf907d31be71fd8))
+
 ## [0.13.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.0...v0.13.1) (2026-12-21)
 
 

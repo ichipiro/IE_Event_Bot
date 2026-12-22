@@ -75,6 +75,16 @@ node --test tools/run_calendar_browser_e2e.mjs
 - `tests/test_discord_notification_retry.py`、`tests/test_meeting_reminders.py`：古い設定の通知抑止、個別宛先、前日・当日の通知窓、開催回単位の重複抑止、照合待ち中に既定先へ送らないこと。
 - `tests/test_external_events.py`：外部 DB だけのプレビュー、設定年を超える指定の拒否、2026年元日午前零時（日本時間）からの公開、両同期経路の掲載制限、内部公開の旧形式行が未照合の間の公開画面停止。実 DB の候補件数や整理結果は検証しない。
 
+### 旧定例会の移行
+
+```bash
+.venv/bin/python -m pytest -q tests/test_meeting_migration.py
+```
+
+架空の旧台帳・対応表・作成投稿から HTTP、Cron、DO Alarm を通し、停止中の書き込みと公開画面の遮断、認証と設定凍結、Webhook の保留・上限、初回に外部更新や再投稿をしないことを確認する。通常系列・単発との混在、次回選出、変更通知の返信先と元投稿の消失、前日通知と旧キャッシュも対象とする。Discord だけ延期された旧回は、選出が切り替わっても共通先に通知しないことを確認する。Google と Discord の両方向で Notion の手入力リンクが別の予定を指した場合や、Webhook が空でも Google に未反映の差分が残る場合を検証する。
+
+KV の古い読み取り、両キューと snapshot の残件、外部照合の不一致、ロック喪失、DO 再起動、保存・送信応答の喪失を注入し、初回の安全な復旧と成否不明時の停止、終了時の再点検と通常運転への復帰を区別する。実データの全系列数、権限、KV 伝播時間、実 Cron、リクエスト上限内での完走は証明しない。[移行手順](BACKEND.md#旧定例会の移行)を参照。
+
 ## 2026-11-09の同期・CI回帰
 
 認証欠落、Notion検索失敗、往復同期の由来、PR branchのシェル展開、Calendar変更時のwatch、DOの期限切れdedupeを回帰対象へ追加した。再現テスト、all-sync step 6の通常upsertでのtoken欠落・実Notion400と残件2件の復旧、最終3実行とCPU中断後の回収履歴は[今回の検証記録](e2e/E2E-SYNC-REGRESSIONS-20261109.md)を参照する。6件は対象の有限ケースとして完了した。

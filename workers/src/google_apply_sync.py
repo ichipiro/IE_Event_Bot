@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -819,6 +820,13 @@ def _event_version(event: dict) -> dict:
     return {"updated": str(event.get("updated") or ""), "hash": _fingerprint([event.get(k) for k in fields])}
 
 
+def _applied_scope(env, *, recurring: bool, track_notion_schedule: bool) -> str:
+    return _fingerprint([
+        _env_text(env, "GOOGLE_CALENDAR_ID"), _env_text(env, "NOTION_EVENT_INTERNAL_ID"), _env_text(env, "NOTION_EVENT_ID"),
+        _env_text(env, "DISCORD_GUILD_ID"), _discord_sync_available(env), recurring, track_notion_schedule,
+    ])
+
+
 def _read_applied(saved, scope: str) -> dict[str, dict]:
     """不完全な版の時刻だけで新しい変更を捨てない。"""
     if not isinstance(saved, dict) or saved.get("scope") != scope or not isinstance(saved.get("events"), dict):
@@ -851,6 +859,7 @@ async def apply_google_events(
     recurring_entries: dict[str, dict] | None = None,
     confirmed_events: dict[str, dict] | None = None,
     delta_cursor: str | None = None,
+    verify_page: Callable[[dict | None, str, dict, str, str], None] | None = None,
 ):
     """
     Google Calendar のイベント一覧を受け取り、Notion と Discord に反映する。
@@ -928,11 +937,7 @@ async def apply_google_events(
     applied = {}
     scope = ""
     if cursor is not None:
-        scope = _fingerprint([
-            _env_text(env, "GOOGLE_CALENDAR_ID"), internal_db, external_db,
-            _env_text(env, "DISCORD_GUILD_ID"), _discord_sync_available(env),
-            recurring_selection is not None, track_notion_schedule,
-        ])
+        scope = _applied_scope(env, recurring=recurring_selection is not None, track_notion_schedule=track_notion_schedule)
         applied = _read_applied(await state.get_json(_APPLIED_KEY, {}), scope)
 
     # 同じIDの新版は、繰越位置とDiscordへの反映済み情報を保ったまま差し替える。
@@ -1003,6 +1008,7 @@ async def apply_google_events(
             within_period = cancelled or publication_allowed(env, start_dt)
             # Notion内部DB (マップ -> direct fetch -> DBクエリ).
             page = None
+            mapped_discord_id = gcal_discord_map.get(google_event_id, "")
             mapped_internal_page_id = str(internal_map.get(google_event_id) or "")
             # マップで引く
             if mapped_internal_page_id:
@@ -1013,19 +1019,17 @@ async def apply_google_events(
                     != google_event_id
                 ):
                     page = None
-                # ページが無ければ削除
-                if not page:
+                if not page and not verify_page:
                     internal_map.pop(google_event_id, None)
-            # GoogleイベントIDでDB検索
-            if not page:
+            # 移行時は照合前の検索結果で対応表を上書きしない。既存の対応先が消えても作り直さない。
+            if not page and not (verify_page and mapped_internal_page_id):
                 page = await _notion_query_by_google_event_id(env, internal_db, google_event_id)
-                if page and page.get("id"):
+                if not page and origin_discord_event_id:
+                    page = await _notion_query_by_message_id(env, internal_db, origin_discord_event_id)
+                if page and page.get("id") and not verify_page:
                     internal_map[google_event_id] = str(page["id"])
-            # Discord由来なら DiscordイベントID でも探す
-            if not page and origin_discord_event_id:
-                page = await _notion_query_by_message_id(env, internal_db, origin_discord_event_id)
-                if page and page.get("id"):
-                    internal_map[google_event_id] = str(page["id"])
+            if verify_page and (page or mapped_internal_page_id):
+                verify_page(page, internal_db, internal_map, google_event_id, mapped_discord_id)
 
             # Notion外部DB (マップ -> direct fetch -> DBクエリ).
             external_page = None
@@ -1044,10 +1048,10 @@ async def apply_google_events(
                         # 古い対応表だけを根拠に、別DB・別予定のページを取り下げない。
                         external_page = None
                     # ページが無ければ削除
-                    if not external_page:
+                    if not external_page and not verify_page:
                         external_map.pop(google_event_id, None)
                 # GoogleイベントIDでDB検索
-                if not external_page:
+                if not external_page and not (verify_page and mapped_external_page_id):
                     external_page = await _notion_query_by_message_id(env, external_db, google_event_id)
                     if not external_page:
                         external_page = await _notion_query_by_google_event_id(env, external_db, google_event_id)
@@ -1073,14 +1077,18 @@ async def apply_google_events(
                             external_db,
                             origin_discord_event_id,
                         )
-                    if external_page and external_page.get("id"):
+                    if external_page and external_page.get("id") and not verify_page:
                         external_map[google_event_id] = str(external_page["id"])
+                if verify_page and (external_page or mapped_external_page_id):
+                    verify_page(external_page, external_db, external_map, google_event_id, mapped_discord_id)
 
             if rule.revision and external_page:
                 _check_external_link(env, external_page, external_db, google_event_id, rule, gcal_discord_map)
             same_occurrence = rule.google_id == google_event_id
             verified_id = ""
-            if rule.revision and (cancelled or not rule.options.discord or same_occurrence or google_event_id in gcal_discord_map):
+            # 移行時は通常予定の手入力リンクも、別の予定の更新・削除に使わせない。
+            if verify_page or (rule.revision and (
+                    cancelled or not rule.options.discord or same_occurrence or google_event_id in gcal_discord_map)):
                 verified_id = _verified_discord_id(env, google_event_id, rule, gcal_discord_map, page, external_page)
 
             # キャンセル済みイベントの処理

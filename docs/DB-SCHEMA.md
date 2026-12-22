@@ -106,6 +106,7 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 | ストレージキー | 値 | 用途 |
 | --- | --- | --- |
 | `lock` | 所有者と期限の JSON | 同期の排他 |
+| `meeting-migration:<停止開始秒>` | 移行段階・構成と状態の指紋・所有者。初回 `busy` では初回フラグ、`saving` では旧状態と台帳保存後の指紋・確定カーソルも保持 | [旧定例会の移行](BACKEND.md#旧定例会の移行)の再開・復旧・終了判定 |
 | `event-settings:<scope>` | シリーズ ID ごとの JSON | 設定・版・開催回・Discord 予定との紐付け・照合待ち |
 | `event-registration:<scope>:<series_sha256>` | `skipped:<google_id>` または `attempted:<google_id>` | 初回設定前の登録記録。末尾は `recurringEventId` の SHA-256 |
 | `sync:last_epoch` | 最終時刻の JSON | クールダウン |
@@ -126,6 +127,8 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 | `e2e:manifest:webhook_change` | E2E cleanup manifest の JSON | Google event更新、短命watch、最初のexists通知、Notion page、重複状態の所有権と復旧 |
 
 E2E manifest は cleanup が必要な間だけ実 ID を保持し、clean 化後は SHA-256 fingerprint へ置き換える。`google_notion`、`webhook_dispatch`、`webhook_change` は Google event ID と Notion page ID、`google_discord` と `discord_google` は Google event ID と Discord Scheduled Event ID、`discord_notion` は Discord Scheduled Event ID と Notion page ID、`qa_notification` は Notion Q&A page ID と Discord message ID、`reminder` は Discord Scheduled Event ID と message ID、`notion_cleanup` は期限到来 page ID と将来日時 page ID を同じ run ID で保持し、片方でも cleanup または所有権確認に失敗すれば dirty を維持する。`webhook_dispatch` はさらにrun専用channel IDとmessage numberを保持し、同じrun IDが所有するDurable Object重複状態だけを削除する。`webhook_delivery`は外部request前にrun専用channel IDを保持し、watch応答と初回通知のどちらが先でも同一resource IDだけを原子的に紐付ける。`webhook_change`はさらにevent更新前cursor、最初の`exists` message number、dispatch要約を保持し、後続の`exists`通知は新たなdispatchへ進めない。watch停止とrun所有重複状態の削除が成功してからeventとpageを回収し、channel / resource / message numberと外部資源IDをfingerprintへ置き換える。run ID、service、kind、サイズを Durable Object 側でも検証し、`SYNC_COORDINATOR` がない場合は KV へフォールバックせず失敗させる。
+
+旧定例会の移行記録は `global` に置く。未作成を `hold` とし、`ready → busy → saving → running → closed` と進む。`running` の全体同期・Discord 単独同期・リマインダーは `busy` を経て成功時に基準を更新する。指紋には全シリーズ設定、選出台帳、両対応表、Discord snapshot、両同期キュー、適用済み版、カーソル、リマインダーキャッシュと snapshot に対応する内部ページの日時基準・通知印を含める。KV 伝播中に値が揃わなければ処理を見送る。移行記録はバックアップではなく、終了してもシリーズ設定や Webhook キューを消去しない。
 
 `mark_google_message_seen`・`claim_google_message`・`finish_google_message`は、当該DOの`gcal_msg:`を最大100件ずつ走査する。期限切れの通常値だけを削除し、有効claim・E2E所有値・判定不能な形式を保持する。50msは一覧取得後のループ内予算で、I/Oを含む全処理の時間上限ではない。cursorで次回へ続行し、既存WebhookキューのAlarmは変更しない。通知操作がなければ期限切れ値は残る。詳細は[今回の検証記録](e2e/E2E-SYNC-REGRESSIONS-20261109.md)を参照する。
 

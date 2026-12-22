@@ -35,6 +35,7 @@ StateStore
 | `workers/src/jobs.py` | Q&A 通知、前日・当日リマインダー、Notion クリーンアップ |
 | `workers/src/event_settings.py` | シリーズ設定の検証、版管理、開催回と Discord 予定の照合 |
 | `workers/src/discord_event_settings.py` | `/event-settings` の操作権限、一覧・詳細・確認画面 |
+| `workers/src/meeting_migration.py`、`meeting_migration_check.py` | 旧定例会の移行制御、初回引き継ぎと復旧、現物照合 |
 | `workers/src/external_events.py` | 外部公開の開始年判定、外部 DB 整理候補の読み取り |
 | `workers/src/notion_calendar_data.py` | Notion の内部・外部公開イベント DB から月表示を取得 |
 | `workers/src/health_checks.py` | Notion、Discord、Google の疎通診断 |
@@ -62,6 +63,7 @@ StateStore
 - `POST /admin/discord/event-settings/register`（本番 Worker）
 - `POST /admin/external-events/preview?through_year=2025`（通常 Worker の設定では2026年を残す）
 - `POST /admin/history-backfill`（単発取り込み時のみ有効）
+- `POST /admin/meeting-migration/{status,check,resume,recover,complete}`（旧定例会の移行時のみ）
 - `GET /admin/migration-status`
 - `GET|POST /jobs/qa-check`
 - `GET|POST /jobs/reminder`
@@ -86,6 +88,33 @@ StateStore
 `POST /admin/discord/event-settings/register` は同じ認可と登録先で `/event-settings` だけを登録・更新する。成功応答の `command` は `event-settings`。機能が無効なら `503 event_settings_disabled` を返す。
 
 外部 DB の整理候補は `POST /admin/external-events/preview` に `through_year` だけを1回指定して確認する。指定可能な年は `2025` / `2026` で、`EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR` があればその年を上限とする。上限超過（`through_year_exceeds_cutoff`）などの引数不正は `400`、除外年・DB の設定不備は `503`、照会失敗や別 DB の行が混入した場合は部分結果を返さず `502`。日付不明の行は `invalid_dates` に分ける。[確認手順](../README.md#46-外部公開用-db-の整理候補を確認する)を参照。以下の履歴取り込みとは別で、適用 API はない。
+
+### 旧定例会の移行
+
+件名で公開・通知を制限していた版から、シリーズ設定に移すときだけ使う。新しい版で先に同期すると、未設定の回が外部公開され、旧専用先の未送信通知が破棄され得る。Cron の停止だけでは手動同期や Webhook の Alarm は止まらない。
+
+#### 停止前の確認
+
+- 旧版で Google・Discord のキュー、snapshot 内の保留操作、Notion の日時変更通知を消化する。全系列を棚卸しし、選出回・件名・対応する Discord 予定と作成投稿、内部 DB の日時と基準値、通常系列の外部ページを確認する。選出なし・未分類・旧専用先を使う単発・外部 DB に残る「定例会」があれば、先に個別の対応を決める。将来分の抽出件数を全系列数の代わりにしない。
+- 全系列が `GOOGLE_APPLY_MAX_EVENTS_PER_RUN` 以内であること、同期ロックの有効時間とリクエスト上限内で全件照合できることを確認する。内部対応表の過去ページも通知印の読み取り対象。実際の Cron、watch の期限、Webhook の滞留、各 DB の共有範囲、専用先の閲覧・投稿・履歴参照・リアクション権限を確認する。移行中は予定や元投稿の編集、別経路の書き込みを避ける。
+- 未送信の前日通知窓をまたがず、窓の開始まで10分以上余裕を取る。認証キャッシュの読み書きに頼らず Google を照会できるようにする。デプロイ・切り戻しは[本番承認手順](fork-upstream-workflow.md#20-本番workerのデプロイ)、Discord 登録・設定保存やデータ修復はそれぞれの承認後に行う。
+
+#### 停止から再開まで
+
+1. 通常同期を許す版を間に挟まず、停止開始の Unix epoch 秒を `MEETING_MIGRATION_START`、`全系列数:旧定例会系列数`（両方とも正の整数）を `MEETING_MIGRATION_EXPECTED` に指定した版へ切り替える。旧 `REGULAR_MEETING_CHANNEL_ID` を保持し、通常の作成・リマインダー先とは分ける。`EVENT_SETTINGS_ENABLED`、`GOOGLE_RECURRING_NEXT_ONLY`、`SYNC_DO_LOCK_ENABLED`、`SYNC_ALL_INCLUDE_DISCORD_NOTION` と Discord 同期を有効にする。移行変数は片方だけ、空文字、不正値でも通常運転に戻らない。途中で開始時刻や設定を書き換えない。
+2. 以下の操作はすべて `POST /admin/meeting-migration/<操作>`、管理用 Bearer 必須、本文不要。`status` の `phase=hold` と `webhooks`（待機件数）を確認する。`GET /admin/migration-status` は別の診断。停止中は手動同期・ジョブ・履歴取り込み・watch 更新・トークン投入・公開 `/calendar` は利用不可。Cron は処理を見送り、認証済み Webhook は DO に保存して Alarm を再予約する。上限128件で新規受付は `503`。満杯になる前に中断方針を決める。
+3. `hold` のまま[コマンドを登録](../README.md#45-繰り返し予定の設定)し、署名付き `/event-settings` で旧定例会だけに内部公開・Discord 登録 ON・作成と日程変更の通知 ON・前日リマインダー ON を保存し、両通知先を旧専用先にする。通常系列は未設定のままにする。旧件名は移行漏れの検出にだけ使い、設定対象は Calendar・Guild・シリーズ ID で識別する。
+4. 停止開始から180〜3600秒の間に `check` を実行する。旧版の最終同期が停止開始後なら進めない。`selected`、`private`、`webhooks`、`action=resume`、`target=ready` を確認し、返された `digest` を `X-Migration-Digest` ヘッダーに指定して `resume` する。点検は同期ロックを使うが、予定・投稿・KV を変更しない。操作時にも再点検し、承認時点と異なれば進めない。
+5. `ready` からは設定保存を凍結する。次の全体同期（手動、Cron または Alarm）が初回引き継ぎを行う。Google の差分と再選出、Notion の所属・リンク・日時、Discord の一覧・個別予定・元投稿を照合する。全件取得への切り替え、未反映の単発や選出変更は許さない。**初回は外部予定の作成・更新・削除、逆同期、通知をせず**、KV の選出台帳と差分カーソルだけを引き継ぐ。`resume` 成功やクールダウンによるスキップを引き継ぎ完了とみなさず、`status` で `running` を確認する。
+6. `running` では照合済みの状態から同期・通知・公開画面を再開する。設定保存は凍結したまま、滞留分を消化する。Google・Discord のどちらからの変更でも、未分類の定例会や Notion のリンクと対応表の競合を検出した場合は処理を止める。旧定例会の日程変更は専用先の元投稿への返信に限り、元投稿が消えても通常投稿に切り替えない。Google で次回に切り替わっても Discord に未完了の旧回が残れば、共通先への誤通知を避けるため処理を止める。移行中のリマインダーは開催予定の回だけを対象にする。
+7. 外部掲載の有無、両通知先と返信先、残件を再確認する。`check` で `webhooks=0`、`action=complete`、`target=closed` を確認し、新しいダイジェストを指定して `complete` する。Webhook が空でも未取得の変更があり得るので、両操作で Google の差分と全系列の選出回を再照合する。差分取得に失敗した場合や、未反映の単発・選出回の切り替わりがあれば終了しない。
+8. `closed` では再び同期・公開画面を停止し、設定も凍結したままにする。Webhook キューは別 DO なので、最終確認後にも新着はあり得る。`status` を再確認し、承認を受けた版で移行変数2つを**削除**する。`--keep-vars` で残らないことを照合し、保存したシリーズ設定と既存のバインディングを維持する。通常版で管理5入口が `404`、同期・公開範囲・通知・新着分の消化が正常であることを確認する。
+
+#### 中断時の判断
+
+- タイムアウトや応答喪失では再実行の前に `status` を確認する。`409` は競合や照合不一致、`503` は確認不能や停止中など。ロックや KV 伝播を待ち、`hold` なら原因を解消して再点検する。`ready` なら `resume` を重ねず、初回全体同期の条件を確認する。
+- ロック解放後、初回の `busy` で旧状態が一致すれば `check` は `action=recover`、`target=ready` を返す。`saving` で当初の保存計画を再現できれば `target=running` を返す。確認後、`X-Migration-Digest` にそのダイジェストを指定して `recover` する。後者は同じ台帳・カーソルの不足分だけを補う。
+- 運転再開後の `busy`、送信成否不明、保存計画や現物の不一致、通知窓・容量・時間の不足は自動復旧しない。投稿履歴、予定、残件と状態を照合し、修復・切り戻しの対象を限定して再承認を得る。KV・DO の消去、移行変数の除去、設定無効化や強制再送で解除しない。Worker の版を戻しても外部データ・投稿・KV・DO は元に戻らない。
 
 ### 終了済みイベントの単発取り込み
 

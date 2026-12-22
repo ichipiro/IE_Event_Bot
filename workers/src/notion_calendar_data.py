@@ -149,20 +149,21 @@ def _notion_event(env, database_id: str, page: dict, *, public: bool) -> Calenda
 
 
 async def _hidden_occurrences(env) -> set[str]:
-    """同期待ちでも、内部公開に切り替えた選出回を公開画面に出さない。"""
+    """同期待ちの内部限定回と、旧定例会の過去の紐付けを公開画面に出さない。"""
     state = StateStore(env)
     try:
         rules = await state.get_series_rules()
+        # 現在の設定を変更しても、旧回の公開範囲は遡って変えない。
+        hidden = {link for rule in rules.values() for pair in rule.retired for link in pair}
         private = {sid for sid, rule in rules.items() if not rule.options.public}
         if not private:
-            return set()
+            return hidden
         registry = await state.get_json("sync:google_recurring")
         if (not isinstance(registry, dict) or registry.get("version") != 1
                 or registry.get("calendar_id") != _env_text(env, "GOOGLE_CALENDAR_ID")
                 or not isinstance(registry.get("series"), dict)):
             raise CalendarReadError("notion_calendar_settings_unavailable")
         # 旧行にはGoogleイベントIDがなく、メッセージIDだけがある場合もある。
-        hidden = set()
         mapping = await state.get_gcal_discord_map()
         for sid in private:
             rule = rules[sid]

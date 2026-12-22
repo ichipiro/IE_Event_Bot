@@ -78,11 +78,17 @@ Google予定のprivate属性 `ie_discord_content_hash` は、最後にDiscordへ
 
 繰り返し予定の選出状態は、適用できなかった回を `sync:google_apply_queue` に保存した後に更新する。設定有効時は、件数上限や失敗で繰り越した選出回の台帳にも `apply_pending: true` を記録する。その回がキューにも今回の取得結果にもなければ、キュー・選出台帳・カーソルを更新しない。反映に成功するか選出が終わったら印を外す。開催後に残る旧回の履歴や、切替前に登録済みの将来回は自動で一括削除しない。
 
+[移行時に終了を確認した通常系列](BACKEND.md#未選出の通常系列を終了確認する場合)では、`sync:google_recurring` に親と全開催回の SHA-256 指紋 `ended_proof` と親の件名を保持する。選出 ID・内容ハッシュは空文字、日程は `null` のままにする。移行後、次回を選出する際は明示的な設定を要求し、選出できたら印を外す。
+
 Notion の日程変更は通常の同期ロック内で処理する。最近編集された行から確認し、作成順の巡回で古い行も確認する。前回の日時と Notion の現在値が異なる場合は、Google の現在値を確認し、日時が変わっていなければ GET で取得した ETag により条件付き更新する。Google の日時が変わっていれば、その現在値を Notion に反映する。基準がない既存行は Google の日時で初期化する。
 
 `sync:discord_notion_queue` の各要素は `id` と `op`（`upsert` / `delete` / `notify`）を持つ。新規イベントの通知が未完了なら `notification: {channel_id, message_id?, settings_revision?}` を付加する。`message_id` は投稿結果を取得した後だけ記録し、リアクションの再試行に使う。同期未完了は `upsert`、同期成功後の通知未完了は `notify` として保存する。完了後はqueueから取り除く。通知なしの従来の `upsert` / `delete` 要素も読み込めるが、旧queueに失われた通知の要否は復元できない。旧実装は `notify` を理解しないため、保留通知がある状態での旧版への切戻しは再同期・通知消失の可能性がある。
 
 作成通知の投稿後は、元のチャンネルとメッセージの ID を `discord:snapshot` のイベントごとの `_creation_notice` に保存する。この情報を除いた指紋でイベントの差分を判定する。日程変更通知は同じチャンネルの元投稿だけに返信し、返信先の ID が確定した未送信の通知は `reply_to` として保持する。未投稿の変更通知は最新の日程だけを残し、投稿が成功した時点で完了とする。
+
+選出中の回は `discord:snapshot` の該当行に `_selected_occurrence: [scope, シリーズID, Google開催回ID]` を保存する。`scope` はシリーズ設定と同じ Calendar・Guild の指紋。初めて一覧から消えた時点でも前回の選出と台帳・対応表を照合できる。旧形式の行にこの項目がないことは、単発予定の証明にならない。`map:gcal_discord` に対応がない場合も、編集可能な Notion の `GoogleイベントID` だけを根拠に Google 予定を削除しない。内外ページのリンク、内部ページの日時基準、Google の `extendedProperties.private` にある `ie_origin` と `ie_discord_event_id` を[削除前の照合](BACKEND.md#discord単独同期)に使う。
+
+選出中の既存回が Discord 一覧から欠落した場合、`_missing_selected` に同じ Google 開催回 ID を記録する。イベント指紋からは `_selected_occurrence`、`_missing_selected`、`_creation_notice`、`_pending_sync` を除く。保留操作は `_pending_sync` と `sync:discord_notion_queue` の両方に残す。初回掲載待ちには欠落印を付けない。旧版は選出記録や欠落印を解釈しないため、切り戻し前に snapshot と queue を確認する。
 
 旧E2E実装の `e2e:google_calendar_crud`、`e2e:discord_crud`、`e2e:notion_crud` がKVに残っている場合、新しいE2E probeは外部操作前に停止する。値を応答へ出さず、既存資源のcleanup状態を人が確認して旧キーを処理するまで自動移行しない。
 
@@ -93,6 +99,12 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 シリーズ設定の `scope` は Google Calendar ID と Discord Guild ID の組の SHA-256。`recurringEventId` ごとに公開・登録・通知設定と `revision` を保持し、保存時は画面の版と照合する。同期ロック中の設定変更は拒否する。`notice_revision` は Discord 登録・作成通知・作成通知先の変更時に、`projection_revision` は初回保存・公開範囲・登録の変更時に更新する。
 
 `google_id`、`discord_id`、`all_day` は開催回の紐付け、`withdrawn_id` は取り下げ対象を識別するための ID。設定は次回の選出や改名でリセットしない。
+
+旧定例会は移行中の切り替えから `retired` に過去の Google 開催回 ID と Discord 予定 ID の組を残す。旧 ID は逆同期・通知に使わず、公開画面でもどちらかの ID が一致する行を隠す。`complete` で `event-settings:<scope>` の該当設定に `meeting` を追加する。移行変数を外しても残る。
+
+- `uid_hash`、`original`、`schedule`：iCalUID、作成投稿のチャンネルとメッセージ ID の組、日程の各指紋。新規掲載待ちでは後者2つは空。
+- `registering`、`posting`：それぞれ登録と投稿の着手を識別する値。登録は現物照合後の紐付け、投稿は応答と queue・snapshot 保存後の確定で解除する。成否不明時に時間だけで解除しない。
+- `reminder_started`：旧キャッシュの送信済み記録を引き継ぎ、以後は送信前に立てる。同じ Google 開催回を再登録しても維持する。到達の証明ではない。
 
 初回保存では `sync:google_recurring` の選出回を `map:gcal_discord` と照合する。Discord ID がなく、台帳の `apply_pending` または `sync:google_apply_queue` のいずれかが同じ回の繰り越しを示す場合は保存を拒否し、初回反映を優先する。それ以外で選出回の Discord ID がない場合、次の登録記録で未登録と照合待ちを区別する。
 
@@ -107,7 +119,7 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 | --- | --- | --- |
 | `lock` | 所有者と期限の JSON | 同期の排他 |
 | `meeting-migration:<停止開始秒>` | 移行段階・構成と状態の指紋・所有者。初回 `busy` では初回フラグ、`saving` では旧状態と台帳保存後の指紋・確定カーソルも保持 | [旧定例会の移行](BACKEND.md#旧定例会の移行)の再開・復旧・終了判定 |
-| `event-settings:<scope>` | シリーズ ID ごとの JSON | 設定・版・開催回・Discord 予定との紐付け・照合待ち |
+| `event-settings:<scope>` | シリーズ ID ごとの JSON | 設定・版・開催回・Discord 予定との紐付け・照合待ち・移行済み定例会の送信保護 |
 | `event-registration:<scope>:<series_sha256>` | `skipped:<google_id>` または `attempted:<google_id>` | 初回設定前の登録記録。末尾は `recurringEventId` の SHA-256 |
 | `sync:last_epoch` | 最終時刻の JSON | クールダウン |
 | `gcal_msg:<channel_id>:<message_number>` | 期限、処理中のclaim所有者、任意のE2E所有run IDのJSON | 処理中leaseと成功済み通知を区別する。成功後はclaimを除去し、従来の期限形式と互換を保つ |

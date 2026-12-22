@@ -8,6 +8,7 @@ from typing import Any, cast
 
 from workers import fetch as _runtime_fetch
 from discord_calendar_data import CALENDAR_TIMEZONE
+from discord_retry_state import split_snapshot
 from event_notifications import reminder_channel
 from event_settings import SeriesRule, SettingsError, discord_series, settings_enabled, settings_scope
 from state import JobStateWriteError
@@ -20,14 +21,16 @@ _DISCORD_MAX_RETRY_DELAY = 10.0
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
     opts = options or {}
     try:
-        return await _runtime_fetch(
+        request = _runtime_fetch(
             url,
             method=opts.get("method"),
             headers=opts.get("headers"),
             body=opts.get("body"),
         )
     except TypeError:
-        return await _runtime_fetch(url, opts)
+        request = _runtime_fetch(url, opts)
+    # 引数形式の違いだけを吸収し、送信後の例外で再度POSTしない。
+    return await request
 
 """
 定期ジョブ群（QA通知 / 前日・当日リマインド / Notion cleanup）を提供するモジュール。
@@ -252,7 +255,7 @@ async def _discord_api_request(env, method: str, path: str, payload=None):
     return None, 429
 
 
-async def _discord_send_message(env, channel_id: str, content: str, allowed_mentions=None) -> bool:
+async def _discord_send_message(env, channel_id: str, content: str, allowed_mentions=None, *, require_id: bool = False) -> bool:
     """Discord チャンネルへメッセージ送信する。"""
     if not channel_id or not content:
         return False
@@ -267,6 +270,9 @@ async def _discord_send_message(env, channel_id: str, content: str, allowed_ment
         f"/channels/{channel_id}/messages",
         payload=payload,
     )
+    if require_id:
+        return (200 <= _status < 300 and isinstance(res, dict) and res.get("channel_id", channel_id) == channel_id
+                and isinstance(res.get("id"), str) and bool(res["id"].strip()))
     return res is not None
 
 
@@ -480,6 +486,12 @@ async def _run_reminder_events(
         except SettingsError as exc:
             return {"ok": False, "error": str(exc)} if return_detail else False
 
+    # リマインダー側の一覧だけで復帰を確定しない。差分同期が照合するまで通知印も付けない。
+    missing: dict[str, str] = {}
+    observed = {}
+    if state.enabled() and _env_text(env, "GOOGLE_RECURRING_NEXT_ONLY").lower() in ("1", "true", "yes", "on"):
+        observed, _ = split_snapshot(await state.get_discord_snapshot(), missing=missing)
+
     # 通知済みイベントIDのキャッシュ
     cache = await state.get_json("reminder_cache", {}) if state.enabled() else {}
     if not isinstance(cache, dict):
@@ -490,7 +502,7 @@ async def _run_reminder_events(
 
     for event in events:
         event_id = str((event or {}).get("id") or "")
-        if not event_id:
+        if not event_id or event_id in missing:
             continue
         start_dt = _parse_rfc3339((event or {}).get("scheduled_start_time"))
         if not start_dt:
@@ -500,11 +512,17 @@ async def _run_reminder_events(
         else:
             start_dt = start_dt.astimezone(timezone.utc)
         rule = rules.get(event_id, SeriesRule())
+        if rule.meeting and str(event.get("status")) != "1":
+            continue
         channel_id = reminder_channel(env, rule.options)
         if not channel_id or not _reminder_due(rule, now_utc, start_dt, window):
             continue
         cache_key = f"google:{settings_scope(env)}:{selected[event_id]}" if event_id in selected else event_id
         if cache_key in cache or event_id in cache:
+            continue
+        if rule.meeting and rule.meeting.original and event_id not in observed:
+            had_error = True
+            failed_event_ids.append(event_id)
             continue
         event_url = _discord_event_url(env, event_id) or ""
         event_name = str((event or {}).get("name") or "(タイトルなし)").strip() or "(タイトルなし)"
@@ -522,16 +540,16 @@ async def _run_reminder_events(
         # Discord REST API メッセージ送信リクエスト
         injected_sender = getattr(env, "_job_send_message", None)
         sender = send_message or (cast(Callable[..., Awaitable[bool]], injected_sender) if callable(injected_sender) else _discord_send_message)
-        sent = await sender(
-            env,
-            channel_id,
-            msg,
-            allowed_mentions={
-                "parse": [],
-                "roles": [role_id],
-                "replied_user": False,
-            },
-        )
+        mentions = {"parse": [], "roles": [role_id], "replied_user": False}
+        if rule.meeting:
+            # 移行完了後は通常ジョブも同じ開催回の着手をDOで一度だけ許可する。
+            try:
+                await state.start_meeting_reminder(rule)
+                sent = await _discord_send_message(env, channel_id, msg, mentions, require_id=True)
+            except Exception:
+                sent = False
+        else:
+            sent = await sender(env, channel_id, msg, allowed_mentions=mentions)
         # 読み取り
         if sent:
             cache[cache_key] = now_utc.isoformat()

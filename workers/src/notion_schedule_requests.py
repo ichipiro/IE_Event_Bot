@@ -74,15 +74,20 @@ async def _mapped_targets(env, state, calendar_id: str) -> dict[str, tuple[str, 
                         and isinstance(entry.get("selected_id"), str) and entry["selected_id"]):
                     selected[entry["selected_id"]] = series_id
     rules = await state.get_series_rules() if settings_enabled(env) else {}
-    for rule in rules.values():
+    excluded = set()
+    for sid, rule in rules.items():
         # 未照合のIDを、Discordを取り下げ済みの開催回とは扱わない。
         rule.resolved_discord_id(discord_mapping)
+        # 日時編集は差分の検査より先に走る。旧回が単発化されてもGoogleへ書き戻さない。
+        excluded.update(gid for gid, _ in rule.retired if gid != rule.google_id)
+        if rule.meeting and selected.get(rule.google_id) != sid:
+            excluded.add(rule.google_id)
     without_discord = {gid for gid, sid in selected.items() if sid in rules and not rules[sid].options.discord}
     targets = {}
     duplicate_pages = set()
     for event_id, page_id in mapping.items():
         if (not isinstance(event_id, str) or not event_id or not isinstance(page_id, str) or not page_id
-                or (not discord_mapping.get(event_id) and event_id not in without_discord)):
+                or event_id in excluded or (not discord_mapping.get(event_id) and event_id not in without_discord)):
             continue
         page_key = _canonical_id(page_id)
         if page_key in targets:

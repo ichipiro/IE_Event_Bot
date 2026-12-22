@@ -10,6 +10,7 @@ from google_auth import get_google_access_token
 from google_recurring import (
     RECURRING_STATE_KEY, RecurringError, prepare_recurring_state, select_recurring_events,
 )
+from google_recurring_end import read_series_end
 from state import StateStore
 
 
@@ -65,6 +66,14 @@ def _to_rfc3339_z(dt: datetime) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+async def ended_series_evidence(calendar: str, token: str, sid: str, uid: str) -> tuple[str, str, set[str]]:
+    """移行の点検専用。取得・形式の異常を空の開催回一覧として扱わない。"""
+    try:
+        return await read_series_end(calendar, token, sid, uid, now=datetime.now(timezone.utc), fetch_impl=fetch)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise RecurringError("google_recurring_end_unconfirmed") from None
 
 
 async def _google_events_list(
@@ -261,6 +270,7 @@ async def run_google_delta_fetch(
             events, recurring_state, selected_ids = await select_recurring_events(
                 calendar_id, bearer_token, recurring_state, events,
                 now_utc=now_utc or datetime.now(timezone.utc), fetch_impl=fetch_impl or fetch, rules=rules,
+                strict_delta=strict_delta,
             )
         except (RecurringError, SettingsError) as exc:
             return {"ok": False, "error": str(exc), "events": 0}

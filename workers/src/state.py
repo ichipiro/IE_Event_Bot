@@ -255,10 +255,32 @@ class StateStore:
         await self._settings_rpc("record_event_registration", series_id=series_id, revision=0,
                                  google_id=google_id, skipped=skipped)
 
-    async def bind_series_event(self, series_id: str, rule: SeriesRule, event: dict, discord_id: str) -> None:
+    async def start_meeting_registration(self, series_id: str, rule: SeriesRule, google_id: str) -> str:
+        claim = uuid4().hex
+        await self._settings_rpc("start_meeting_registration", series_id=series_id, revision=rule.revision,
+                                 google_id=google_id, previous=[rule.google_id, rule.discord_id], claim=claim)
+        return claim
+
+    async def bind_series_event(
+        self, series_id: str, rule: SeriesRule, event: dict, discord_id: str, *, registration: str = "",
+    ) -> None:
         await self._settings_rpc("bind_event_settings", series_id=series_id, revision=rule.revision,
-                                 google_id=event["id"], discord_id=discord_id,
+                                 google_id=event["id"], discord_id=discord_id, registration=registration,
                                  all_day=bool((event.get("start") or {}).get("date")))
+
+    async def start_meeting_post(self, rule: SeriesRule, original: str, schedule: str) -> str:
+        claim = uuid4().hex
+        await self._settings_rpc("start_meeting_post", revision=rule.revision, google_id=rule.google_id,
+                                 discord_id=rule.discord_id, original=original, schedule=schedule, claim=claim)
+        return claim
+
+    async def finish_meeting_post(self, rule: SeriesRule, claim: str, original: str, schedule: str) -> None:
+        await self._settings_rpc("finish_meeting_post", revision=rule.revision, google_id=rule.google_id,
+                                 discord_id=rule.discord_id, original=original, schedule=schedule, claim=claim)
+
+    async def start_meeting_reminder(self, rule: SeriesRule) -> None:
+        await self._settings_rpc("start_meeting_reminder", revision=rule.revision, google_id=rule.google_id,
+                                 discord_id=rule.discord_id)
 
     async def get_e2e_manifest(self, service: str) -> dict | None:
         """E2E cleanup manifest を強整合な Durable Object から取得する。"""

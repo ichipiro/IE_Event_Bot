@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.13.3](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.2...v0.13.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **sync:** 一覧欠落時に最終回と単発の削除根拠を照合する ([8b94b2d](https://github.com/ichipiro/IE_Event_Bot/commit/8b94b2d9c10482597361639c59dd686954414c89))
+* **sync:** 最終回の誤通知と一覧初回欠落時の誤削除を防ぐ ([e76fdf5](https://github.com/ichipiro/IE_Event_Bot/commit/e76fdf5bb94eaaa8e53c35d9d41d199d70d8f291))
+* **sync:** 旧定例会移行で終了系列を照合し、一覧欠落時の通知を保全する ([901131c](https://github.com/ichipiro/IE_Event_Bot/commit/901131ce9b7889e1932fb58b734984dd3f5ac4dc))
+* **sync:** 旧定例会移行で終了系列を照合し、一覧欠落時の通知を保全する ([33c7266](https://github.com/ichipiro/IE_Event_Bot/commit/33c7266ae170849d2ac375b930fd04ef80a732a2))
+
 ## [0.13.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.1...v0.13.2) (2026-12-22)
 
 

@@ -2,11 +2,12 @@
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
 from urllib.parse import quote, urlencode
 
-from event_settings import SeriesRule
+from event_settings import MeetingDelivery, SeriesRule
 from google_event_content import google_content_hash
 from google_schedule_update import ScheduleValueError, google_schedule
 
@@ -70,6 +71,11 @@ def prepare_recurring_state(calendar_id: str, previous) -> tuple[dict, bool]:
                 or not isinstance(entry.get("content_hash"), str)
                 or not isinstance(entry.get("advance_at"), str)):
             raise RecurringError("google_recurring_state_invalid")
+        if "ended_proof" in entry and (
+                not isinstance(entry["ended_proof"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["ended_proof"])
+                or entry["selected_id"] or entry["content_hash"] or entry.get("schedule") is not None
+                or entry.get("apply_pending")):
+            raise RecurringError("google_recurring_state_invalid")
         _parse_instant(entry["advance_at"])
         if entry["selected_id"] and (schedule := entry.get("schedule")):
             if not isinstance(schedule, dict):
@@ -100,7 +106,7 @@ def _changes_hash(events: list[dict]) -> str:
 
 async def _next_instance(
     calendar_id: str, bearer_token: str, series_id: str, entry: dict,
-    now_utc: datetime, fetch_impl, cancelled_ids: set,
+    now_utc: datetime, fetch_impl, cancelled_ids: set, *, strict: bool = False,
 ) -> tuple[dict | None, bool]:
     """次の候補と、選出済みの回が切替時刻を過ぎたかを返す。"""
     time_min = now_utc.astimezone(_JST).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -129,10 +135,17 @@ async def _next_instance(
             data = json.loads(await response.text() or "{}")
         except (ValueError, TypeError):
             raise RecurringError("google_recurring_list_invalid") from None
-        if not isinstance(data, dict) or not isinstance(data.get("items", []), list):
+        if (not isinstance(data, dict) or not isinstance(data.get("items", []), list)
+                or (strict and (status != 200 or "items" not in data))):
             raise RecurringError("google_recurring_list_invalid")
+        if strict and "nextPageToken" in data:
+            token = data["nextPageToken"]
+            if not isinstance(token, str) or not token.strip() or token in seen_tokens:
+                raise RecurringError("google_recurring_list_invalid")
         for event in data.get("items", []):
-            if not isinstance(event, dict):
+            if not isinstance(event, dict) or (strict and (
+                    event.get("recurringEventId") != series_id or event.get("iCalUID") != entry["ical_uid"]
+                    or event.get("status") != "confirmed")):
                 raise RecurringError("google_recurring_list_invalid")
             if (event.get("recurringEventId") != series_id or event.get("status") == "cancelled"
                     or event.get("id") in cancelled_ids):
@@ -157,12 +170,51 @@ async def _next_instance(
         seen_tokens.add(page_token)
 
 
+def check_ended_changes(series: dict, events: list[dict], *, queued: bool = False) -> None:
+    """終了確認の印を単発化・系列の分割や古い残件で迂回させない。"""
+    ended = {sid: row["ical_uid"] for sid, row in series.items() if "ended_proof" in row}
+    if not ended:
+        return
+    for event in events:
+        gid, sid, uid = event.get("id"), event.get("recurringEventId"), event.get("iCalUID")
+        if gid not in ended and sid not in ended and uid not in ended.values():
+            continue
+        parent = gid in ended and not sid and event.get("recurrence")
+        if (queued or (not parent and (sid not in ended or gid in ended))
+                or uid != ended[sid or gid] or event.get("status") != "confirmed"):
+            raise RecurringError("google_recurring_review_required")
+
+
+def check_meeting_changes(rules: dict[str, SeriesRule], events: list[dict], *, raw: bool = False) -> None:
+    """親の削除で台帳から行が消えた後も、移行時の系列と旧回を照合する。"""
+    for sid, rule in rules.items():
+        if not rule.meeting:
+            continue
+        known = {sid, rule.google_id, *(gid for gid, _ in rule.retired)}
+        for event in events:
+            gid, parent = event.get("id"), event.get("recurringEventId")
+            uid = event.get("iCalUID")
+            same_uid = bool(uid) and MeetingDelivery.fingerprint(uid) == rule.meeting.uid_hash
+            cancelled = event.get("status") == "cancelled"
+            if raw and gid == sid and not parent and (cancelled or event.get("recurrence")):
+                pass  # 非展開差分の親は選出処理にだけ渡す。
+            elif parent != sid or gid == sid:
+                if gid in known or parent == sid or same_uid:
+                    raise RecurringError("google_recurring_review_required")
+                continue
+            if not same_uid and (not cancelled or uid):
+                raise RecurringError("google_recurring_review_required")
+
+
 async def select_recurring_events(
     calendar_id: str, bearer_token: str, candidate: dict, events: list[dict],
     *, now_utc: datetime, fetch_impl, rules: dict[str, SeriesRule] | None = None,
+    strict_delta: bool = False,
 ) -> tuple[list[dict], dict, list[str]]:
     """通常予定と選出回の変更だけを返し、保存は呼出元の適用成功後へ委ねる。"""
     series = candidate["series"]
+    check_ended_changes(series, events)
+    check_meeting_changes(rules or {}, events, raw=True)
     incoming: dict[str, list[dict]] = {}
     selected_events = []
     cancelled_ids = set()
@@ -226,7 +278,13 @@ async def select_recurring_events(
             continue
         selected, current_elapsed = await _next_instance(
             calendar_id, bearer_token, series_id, entry, now_utc, fetch_impl, cancelled_occurrences,
+            strict=strict_delta or "ended_proof" in entry,
         )
+        if selected and "ended_proof" in entry:
+            # 移行後に公開範囲を明示して保存するまでは、既定の公開設定で再開しない。
+            if strict_delta or not rule.revision or rule.binding_pending:
+                raise RecurringError("google_recurring_review_required")
+            del entry["ended_proof"]
         old_id = entry["selected_id"]
         new_id = str((selected or {}).get("id") or "")
         if old_id != new_id and not (due or current_elapsed):

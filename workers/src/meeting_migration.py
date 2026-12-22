@@ -4,18 +4,18 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 
 from workers import Response
 
 from discord_notion_sync import (
-    _discord_send_message, _notify_discord_event_created, _sync_discord_event_delete, _sync_discord_event_upsert,
+    _discord_send_message, _notify_discord_event_created, _snapshot_schedule, _sync_discord_event_delete, _sync_discord_event_upsert,
     run_discord_notion_poll_sync,
 )
 from discord_retry_state import split_snapshot
-from event_settings import SeriesRule, settings_scope
+from event_settings import MeetingDelivery, SeriesRule, protect_meetings, settings_scope
 from google_apply_sync import _resolve_discord_event_id_for_google_event, _sync_to_discord
 from google_calendar_sync import run_google_delta_fetch
 from google_recurring import RECURRING_STATE_KEY
@@ -50,8 +50,10 @@ def _absent(value) -> bool:
 
 
 def enabled(env) -> bool:
-    # 片方の未設定、空文字、書式不正を通常運転への指示とはみなさない。
-    return any(not _absent(getattr(env, key, None)) for key in ("MEETING_MIGRATION_START", "MEETING_MIGRATION_EXPECTED"))
+    # 設定の一部だけが残った場合、空文字、書式不正を通常運転への指示とはみなさない。
+    return any(not _absent(getattr(env, key, None)) for key in (
+        "MEETING_MIGRATION_START", "MEETING_MIGRATION_EXPECTED", "MEETING_MIGRATION_ENDED",
+    ))
 
 
 def session(env) -> str:
@@ -84,6 +86,11 @@ def _config(env) -> str:
         "DISCORD_NAME_LIMIT", "DISCORD_LOCATION_FALLBACK", "DISCORD_LOCATION_LIMIT", "DISCORD_DESCRIPTION_LIMIT",
         "NOTION_PROP_MESSAGE_ID", "NOTION_PROP_GOOGLE_EVENT_ID", "NOTION_PROP_DATE", "NOTION_PROP_TITLE",
     )]
+    review = getattr(env, "MEETING_MIGRATION_ENDED", None)
+    if not _absent(review):
+        if not isinstance(review, str) or not _HASH.fullmatch(review):
+            raise MigrationBlocked("meeting_config_invalid")
+        fields.append(review)
     return digest([session(env), settings_scope(env), discord_ids, fields, projection])
 
 
@@ -151,6 +158,8 @@ async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, in
     if action == "prepare":
         marker.update({name: payload[name] for name in ("previous", "partial", "cursor")})
     _validate_marker(marker, config)
+    if action == "complete":
+        await protect_meetings(storage, settings_scope(env), payload["meetings"])
     if action == "recover" or (action == "finish" and payload.get("full") is True):
         # 全体同期の確定だけが最終成功時刻を進める。解放後の旧ownerからは更新しない。
         await storage.put("sync:last_epoch", json.dumps({"last_epoch": time.time()}))
@@ -160,7 +169,8 @@ async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, in
 
 async def _transition(state, transition: str, **fields) -> dict:
     config = _config(state.env)
-    response = await state._settings_rpc("meeting_migration", config=config, transition=transition, **fields)
+    extra = {"meetings": await state.delivery_records()} if transition == "complete" else {}
+    response = await state._settings_rpc("meeting_migration", config=config, transition=transition, **fields, **extra)
     if transition == "read":
         if response != {"ok": True, "phase": "hold"}:
             _validate_marker(response, config)
@@ -202,6 +212,7 @@ class MigrationState(StateStore):
         self._owner = owner
         self._approved = ""
         self._reselected: dict | None = None
+        self._ended: dict[str, tuple[str, str]] = {}
         self.initial = False
 
     async def load(self) -> None:
@@ -240,17 +251,40 @@ class MigrationState(StateStore):
     async def get_series_rules(self) -> dict[str, SeriesRule]:
         return dict(self._rules)
 
+    async def delivery_records(self) -> dict:
+        """移行設定を外した後も、確認済みの開催回を初回掲載として再投稿させない。"""
+        notices = {}
+        snapshot, _ = split_snapshot(await self.get_discord_snapshot(), creation_notices=notices)
+        cache = await self.get_json("reminder_cache", {})
+        registry = await self.get_json(RECURRING_STATE_KEY)
+        if not isinstance(cache, dict) or not isinstance(registry, dict):
+            raise MigrationBlocked("meeting_state_invalid")
+        series = registry["series"]
+        records = {}
+        for sid, rule in self._rules.items():
+            did = rule.discord_id
+            key = f"google:{settings_scope(self.env)}:{rule.google_id}"
+            delivery = MeetingDelivery(
+                uid_hash=digest(series[sid]["ical_uid"]),
+                original=MeetingDelivery.fingerprint([notices[did]["channel_id"], notices[did]["message_id"]]),
+                schedule=MeetingDelivery.fingerprint(_snapshot_schedule(snapshot[did])),
+                reminder_started=did in cache or key in cache,
+            )
+            records[sid] = {"rule": asdict(rule), "delivery": asdict(delivery)}
+        return records
+
     async def _check_owner(self) -> None:
         if not self._owner or self._require_owner is None:
             raise MigrationBlocked("meeting_lock_unavailable")
         await self._require_owner(self._owner)
 
-    async def bind_series_event(self, series_id: str, rule: SeriesRule, event: dict, discord_id: str) -> None:
+    async def bind_series_event(
+        self, series_id: str, rule: SeriesRule, event: dict, discord_id: str, *, registration: str = "",
+    ) -> None:
         await self._check_owner()
-        await super().bind_series_event(series_id, rule, event, discord_id)
+        await super().bind_series_event(series_id, rule, event, discord_id, registration=registration)
         # 移行中に許可した設定はすべて登録ON。次回選出による紐付け変更だけを追跡する。
-        self._rules[series_id] = replace(rule, google_id=event["id"], discord_id=discord_id,
-                                         all_day=bool(event["start"].get("date")))
+        self._rules[series_id] = rule.bind(event["id"], discord_id, bool(event["start"].get("date")), migrating=True)
 
     async def _kv_text(self, key: str) -> str | None:
         if key in self._values:
@@ -281,17 +315,17 @@ class MigrationState(StateStore):
         last = await self.get_sync_last_epoch()
         if not 0 < last <= time.time() or (not projected and last > int(self.env.MEETING_MIGRATION_START)):
             raise MigrationBlocked("meeting_legacy_sync_active")
-        result = await inspect_legacy(self, projected=projected)
+        result, self._ended = await inspect_legacy(self, projected=projected)
         if not self.initial:
             # Webhook が空でも未取得の変更はあり得る。終了時にも初回と同じ条件で点検する。
             delta = await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True)
-            await check_batch(self, delta)
+            await check_batch(self, delta, self._ended)
             if not projected:
                 self._reselected = delta["recurring_state"]
         await self.verify()
         if await self.get_sync_last_epoch() != last:
             raise MigrationBlocked("meeting_state_changed")
-        self._approved = digest([self.checkpoint(), last])
+        self._approved = digest([self.checkpoint(), last, self._ended])
         return result
 
     async def start_writes(self) -> None:
@@ -321,7 +355,7 @@ class MigrationState(StateStore):
     async def run_initial(self) -> None:
         """照合済みの選出回だけを引き継ぎ、通常の新規作成・削除・逆同期には渡さない。"""
         result = await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True)
-        events = await check_batch(self, result)
+        events = await check_batch(self, result, self._ended)
         await self.verify()
         await self.start_writes()
         registry = result["recurring_state"]
@@ -393,12 +427,9 @@ class MigrationState(StateStore):
 
     async def _notify(self, env, event: dict, *, delivery: dict) -> bool:
         rule = next((rule for rule in self._rules.values() if rule.discord_id == event["id"]), SeriesRule())
-        # 元投稿が点検後に消えても、旧専用先への変更通知を通常投稿に切り替えない。
-        require_reply = not rule.options.public and delivery.get("kind") == "rescheduled"
         await self._before_delivery()
         return await _notify_discord_event_created(
-            env, event, delivery=delivery, options=rule.options,
-            send_message=partial(_discord_send_message, require_reply=require_reply),
+            env, event, delivery=delivery, options=rule.options, strict_reply=not rule.options.public,
         )
 
     async def run_poll(self) -> dict:

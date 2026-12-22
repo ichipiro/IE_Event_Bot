@@ -190,14 +190,15 @@ class SyncCoordinator(DurableObject):
             lock = _decode_lock_record(await self.ctx.storage.get("lock"))
             return await coordinator(self.env, self.ctx.storage, payload, lock)
 
-        if action in ("get_event_settings", "save_event_settings", "bind_event_settings", "record_event_registration"):
+        if action in ("get_event_settings", "save_event_settings", "bind_event_settings", "record_event_registration",
+                      "start_meeting_registration", "start_meeting_post", "finish_meeting_post", "start_meeting_reminder"):
             from event_settings import settings_action
-            from meeting_migration import settings_frozen
+            from meeting_migration import enabled, settings_frozen
             lock = _decode_lock_record(await self.ctx.storage.get("lock")) if action == "save_event_settings" else {}
             locked = float(lock.get("expires_at") or 0) > now
             if action == "save_event_settings" and await settings_frozen(self.env, self.ctx.storage):
                 return {"ok": False, "error": "meeting_settings_frozen"}, 409
-            return await settings_action(self.ctx.storage, payload, locked=locked)
+            return await settings_action(self.ctx.storage, payload, locked=locked, migrating=enabled(self.env))
 
         if action in ("save_activity_month", "load_activity_month"):
             from discord_calendar_launch import activity_month_action

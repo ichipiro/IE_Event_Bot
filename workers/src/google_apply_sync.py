@@ -11,6 +11,7 @@ from workers import fetch as _runtime_fetch
 from google_event_content import DISCORD_CONTENT_HASH, google_content_hash
 from google_auth import get_google_access_token
 from google_calendar_sync import DELTA_OVERLAP
+from google_recurring import RecurringError, check_ended_changes, check_meeting_changes
 from event_settings import SeriesRule, SettingsError, settings_enabled
 from external_events import publication_allowed
 from google_schedule_update import ScheduleValueError, google_schedule, requested_schedule
@@ -38,14 +39,16 @@ class _PageIdWriteFailed(RuntimeError):
 async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
     opts = options or {}
     try:
-        return await _runtime_fetch(
+        request = _runtime_fetch(
             url,
             method=opts.get("method"),
             headers=opts.get("headers"),
             body=opts.get("body"),
         )
     except TypeError:
-        return await _runtime_fetch(url, opts)
+        request = _runtime_fetch(url, opts)
+    # 送信後のTypeErrorでDiscord予定を重複作成しない。
+    return await request
 
 """
 Google Calendar 差分イベントを Notion / Discord へ適用するモジュール。
@@ -651,6 +654,37 @@ def _build_discord_payload(env, event: dict):
     }
 
 
+def _matches_discord_projection(env, event: dict, current: dict) -> bool:
+    """終了時刻を補わず、Googleからの投影とDiscordの現物を照合する。"""
+    payload = _build_discord_payload(env, event)
+    return bool(payload and str(current.get("status")) == "1"
+                and all(_parse_rfc3339(current.get(key)) == _parse_rfc3339(payload[key])
+                        for key in ("scheduled_start_time", "scheduled_end_time"))
+                and payload["name"] == current.get("name") and payload["description"] == (current.get("description") or "")
+                and payload["entity_metadata"]["location"].strip()
+                == str((current.get("entity_metadata") or {}).get("location") or "").strip())
+
+
+async def _register_meeting(env, state, rule: SeriesRule, event: dict, mapping: dict) -> str:
+    """移行済み系列の新規登録だけは、現物を確認してからDOと対応表を確定する。"""
+    sid, gid = event["recurringEventId"], event["id"]
+    snapshot = await state.get_discord_snapshot()
+    claim = await state.start_meeting_registration(sid, rule, gid)
+    created = await _discord_create_event(env, event)
+    did = created.get("id") if isinstance(created, dict) else None
+    if (not isinstance(did, str) or not did.strip() or did in snapshot or did in mapping.values()
+            or did in (rule.discord_id, rule.withdrawn_id)):
+        raise RuntimeError("meeting_registration_pending")
+    guild = _env_text(env, "DISCORD_GUILD_ID")
+    current = await _discord_api_request(env, "GET", f"/guilds/{guild}/scheduled-events/{quote(did, safe='')}")
+    if (not isinstance(current, dict) or current.get("id") != did or current.get("guild_id") != guild
+            or not _matches_discord_projection(env, event, current)):
+        raise RuntimeError("meeting_registration_pending")
+    await state.bind_series_event(sid, rule, event, did, registration=claim)
+    mapping[gid] = did
+    return did
+
+
 async def _discord_create_event(env, event: dict):
     """Discord イベントを新規作成する。"""
     guild_id = _env_text(env, "DISCORD_GUILD_ID", "")
@@ -905,6 +939,19 @@ async def apply_google_events(
         gcal_notion_map = {"internal": {}, "external": {}}
         queued_events = []
  
+    # 選出外の残件を捨てる前に、別経路からの単発化・再公開を拒否する。
+    try:
+        batch = [*queued_events, *(confirmed_events or {}).values(), *(events or [])]
+        if recurring_entries is not None:
+            check_ended_changes(recurring_entries, batch, queued=True)
+        check_meeting_changes(rules, batch)
+        protected = {did for rule in rules.values() if rule.meeting
+                     for did in (rule.discord_id, rule.withdrawn_id, *(old for _, old in rule.retired)) if did}
+        if protected and any(_google_origin_discord_event_id(event) in protected for event in batch):
+            raise RecurringError("google_recurring_review_required")
+    except RecurringError as exc:
+        return {"ok": False, "error": str(exc), "processed": 0}
+
     # 今回渡されたイベントと、前回残りをマージ
     # 一覧にまだ載っていない確定日時も反映する。繰り返し予定は選出中の回に限定する。
     selected_ids = recurring_selection or set()
@@ -1088,8 +1135,10 @@ async def apply_google_events(
             verified_id = ""
             # 移行時は通常予定の手入力リンクも、別の予定の更新・削除に使わせない。
             if verify_page or (rule.revision and (
-                    cancelled or not rule.options.discord or same_occurrence or google_event_id in gcal_discord_map)):
+                    cancelled or not rule.options.discord or same_occurrence or rule.meeting or google_event_id in gcal_discord_map)):
                 verified_id = _verified_discord_id(env, google_event_id, rule, gcal_discord_map, page, external_page)
+            if rule.meeting and not cancelled and (origin_discord_event_id or (not same_occurrence and verified_id)):
+                raise RuntimeError("discord_binding_unverified")
 
             # キャンセル済みイベントの処理
             if cancelled:
@@ -1278,7 +1327,10 @@ async def apply_google_events(
                 # 以前の見送り記録は、Discordへの作成要求より先に無効にする。
                 skipped = not (origin_discord_event_id or linked_id) and (skip_started or not _discord_sync_available(env))
                 await state.record_initial_registration(series_id, google_event_id, skipped=skipped)
-            if origin_discord_event_id:
+            register_meeting = rule.meeting and not linked_id and not skip_started and _discord_sync_available(env)
+            if register_meeting:
+                discord_event_id = await _register_meeting(env, state, rule, event, gcal_discord_map)
+            elif origin_discord_event_id:
                 discord_event_id = origin_discord_event_id
                 gcal_discord_map[google_event_id] = origin_discord_event_id
             elif (gcal_discord_map.get(google_event_id)
@@ -1292,14 +1344,16 @@ async def apply_google_events(
             else:
                 # 所有資源E2Eでは、この呼出しだけ固定失敗を注入できる。
                 discord_event_id = await (discord_syncer or _sync_to_discord)(
-                    env, event, *discord_pages, gcal_discord_map,
+                    env, event, *discord_pages, dict(gcal_discord_map) if rule.meeting else gcal_discord_map,
                 )
+                if rule.meeting and discord_event_id and discord_event_id != linked_id:
+                    raise RuntimeError("discord_binding_conflict")
                 if _discord_sync_available(env) and not discord_event_id:
                     had_error = True
                     event_failed = True
                     errors.append(f"discord_sync_failed:{google_event_id}")
 
-            if rule.revision and (discord_event_id or (rule.binding_pending and not event_failed)):
+            if rule.revision and not register_meeting and (discord_event_id or (rule.binding_pending and not event_failed)):
                 # Discord同期が無効な場合も、照合できた既存IDを未登録に戻さない。
                 await state.bind_series_event(series_id, rule, event, discord_event_id or verified_id)
 

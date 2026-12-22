@@ -78,10 +78,15 @@ node --test tools/run_calendar_browser_e2e.mjs
 ### 旧定例会の移行
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_meeting_migration.py
+.venv/bin/python -m pytest -q tests/test_meeting_migration.py tests/test_meeting_migration_ended.py \
+  tests/test_recurring_schedule_notifications.py
 ```
 
 架空の旧台帳・対応表・作成投稿から HTTP、Cron、DO Alarm を通し、停止中の書き込みと公開画面の遮断、認証と設定凍結、Webhook の保留・上限、初回に外部更新や再投稿をしないことを確認する。通常系列・単発との混在、次回選出、変更通知の返信先と元投稿の消失、前日通知と旧キャッシュも対象とする。Discord だけ延期された旧回は、選出が切り替わっても共通先に通知しないことを確認する。Google と Discord の両方向で Notion の手入力リンクが別の予定を指した場合や、Webhook が空でも Google に未反映の差分が残る場合を検証する。
+
+- `test_meeting_migration_ended.py`：通常系列の確認値、`COUNT` / `UNTIL`、全ページの照合、取消・延期・重複・取得失敗の拒否、各段階で根拠が変わった場合の停止、再選出時の公開抑止を確認する。終了確認済みの系列があっても、別の選出回の欠落は許さない。
+- `test_recurring_schedule_notifications.py`：初回掲載待ちと一覧欠落の区別、同一 ID の復帰、返信・リアクションの保留、古いキューとの混在、リマインダーの再開を確認する。親やスコープの不一致、未照合のまま処理枠を超えた場合、未選出行と不完全な開催日時、Google の由来情報による単発の削除可否、正式な親取消も検証する。
+- `test_meeting_migration.py`：移行中に最終回の選出が終わり、Discord だけ延期されても、変更通知・リマインダーを送らず停止することを確認する。移行後は新旧 snapshot で一覧欠落と索引の遅延を再現する。未選出行が残る場合、内外の片方しか残らない場合、内部リンクが別の単発を指す場合も、誤削除・元投稿記録の消失・復帰時の再投稿がないことを検証する。返信不能時の通常投稿禁止、登録や送信の応答喪失後の再試行抑止、旧回の再出現・単発化、公開画面と Notion 日時編集も対象とする。
 
 KV の古い読み取り、両キューと snapshot の残件、外部照合の不一致、ロック喪失、DO 再起動、保存・送信応答の喪失を注入し、初回の安全な復旧と成否不明時の停止、終了時の再点検と通常運転への復帰を区別する。実データの全系列数、権限、KV 伝播時間、実 Cron、リクエスト上限内での完走は証明しない。[移行手順](BACKEND.md#旧定例会の移行)を参照。
 

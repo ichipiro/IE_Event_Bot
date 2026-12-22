@@ -11,7 +11,9 @@ from workers import fetch as _runtime_fetch
 
 from discord_retry_state import merge_retry_ops, snapshot_with_pending, split_snapshot
 from event_notifications import creation_channel
-from event_settings import EventOptions, MeetingDelivery, SeriesRule, SettingsError, discord_series, settings_enabled
+from event_settings import (
+    EventOptions, MeetingDelivery, SeriesRule, SettingsError, discord_series, settings_enabled, settings_scope,
+)
 from external_events import publication_allowed
 from google_auth import get_google_access_token
 from google_apply_sync import _parse_google_event_times, page_id_to_fill
@@ -953,7 +955,7 @@ async def _google_delete_event(env, token: str, google_event_id: str):
     return int(response.status) < 400
 
 
-async def _google_event_kind(env, token: str, google_event_id: str) -> str:
+async def _google_event_kind(env, token: str, google_event_id: str, *, by_series: dict[str, str] | None = None) -> str:
     """過去回も含めてGoogle側の繰返し予定を識別する。"""
     calendar_id = _env_text(env, "GOOGLE_CALENDAR_ID")
     response = await fetch(
@@ -971,16 +973,10 @@ async def _google_event_kind(env, token: str, google_event_id: str) -> str:
     if event.get("status") == "cancelled":
         return "missing"
     if event.get("recurringEventId") or event.get("recurrence"):
+        if by_series is not None and event.get("recurringEventId") not in by_series:
+            return "error"
         return "recurring"
     return "single"
-
-
-async def _google_delete_unless_recurring(env, token: str, google_event_id: str) -> bool:
-    """Discord一覧から消えた過去回で、Googleの繰返し予定を削除しない。"""
-    kind = await _google_event_kind(env, token, google_event_id)
-    if kind in ("missing", "recurring"):
-        return True
-    return kind == "single" and await _google_delete_event(env, token, google_event_id)
 
 
 async def _sync_discord_event_upsert(
@@ -1165,6 +1161,7 @@ async def _sync_discord_event_delete(
     env, event_id: str, google_token: str | None, *,
     expected_internal_page_id: str | None = None,
     before_apply: _BeforeApply | None = None,
+    checked: tuple[dict | None, str] | None = None,
 ) -> bool:
     """
     Discord から削除されたイベントを Google/Notion から除去する。
@@ -1179,7 +1176,12 @@ async def _sync_discord_event_delete(
         return False
     if expected_internal_page_id is not None and not internal_db:
         return False
-    internal_page = await _notion_query_by_message_id(env, internal_db, event_id) if internal_db else None
+    # 事前照合済みなら、再検索で別ページや別の開催回にすり替えない。
+    if checked is not None:
+        internal_page, kind = checked
+    else:
+        internal_page = await _notion_query_by_message_id(env, internal_db, event_id) if internal_db else None
+        kind = "single"
     external_page = None
     if before_apply:
         # 移行中は内部を消す前に両方の参照を確認し、照合したページをそのまま使う。
@@ -1193,11 +1195,15 @@ async def _sync_discord_event_delete(
             return False
         google_event_id = _notion_extract_rich_text(internal_page, prop_google_id) if internal_page else None
         if google_event_id and _google_sync_enabled(env) and google_token:
-            delete_google = _google_delete_unless_recurring if _recurring_next_only(env) else _google_delete_event
-            deleted = await delete_google(env, google_token, google_event_id)
-            if not deleted:
+            if checked is None and _recurring_next_only(env):
+                kind = await _google_event_kind(env, google_token, google_event_id)
+            # 選出解除済みの過去回でも、Googleの繰り返し予定は削除しない。
+            if kind == "single":
+                if not await _google_delete_event(env, google_token, google_event_id):
+                    return False
+            elif kind not in ("missing", "recurring"):
                 return False
-        if internal_page and not await _notion_archive_page(env, internal_page.get("id")):
+        if internal_page and not await _notion_archive_page(env, internal_page["id"]):
             return False
     if external_db and not before_apply:
         external_page = await _notion_query_by_message_id(env, external_db, event_id)
@@ -1242,6 +1248,59 @@ async def run_discord_notion_poll_sync(
     )
 
 
+async def _check_removed_parents(
+    env, state, removed: dict[str, str], known: dict[str, str], retired: dict[str, str],
+) -> None:
+    """親取消を反映済みなら、旧回の対応と内部ページも取り下げ済みのはず。"""
+    if not removed:
+        return
+    pages = await state.get_gcal_notion_map()
+    for did, gid in removed.items():
+        if did in known or gid in pages["internal"] or gid in pages["external"]:
+            raise SettingsError("event_settings_registry_invalid")
+        if did in retired:
+            # 旧回は通常のdelete照合を通らない。全索引が遅延した場合も元投稿を捨てない。
+            try:
+                page = await _notion_query_by_message_id(env, _env_text(env, "NOTION_EVENT_INTERNAL_ID"), did)
+            except Exception:
+                raise SettingsError("event_settings_unavailable") from None
+            if page:
+                raise SettingsError("event_settings_registry_invalid")
+
+
+async def _check_unbound_deletes(
+    env, state, token: str | None, candidates: list[str], known: dict[str, str], by_series: dict[str, str],
+) -> dict[str, tuple[dict | None, str]]:
+    """旧snapshotや親の消失時も、単発・選出解除と索引の未到着を削除前に区別する。"""
+    checked = {}
+    active = set(by_series.values()) - {""}
+    unlinked = active - set(known.values())
+    internal = _env_text(env, "NOTION_EVENT_INTERNAL_ID")
+    prop = _prop(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID")
+    for did in candidates:
+        try:
+            page = await _notion_query_by_message_id(env, internal, did) if internal else None
+            linked = _notion_extract_rich_text(page, prop) if page else None
+            gid = known.get(did) or linked
+            if (not gid and unlinked) or gid in active or (linked and linked != gid):
+                raise SettingsError("event_settings_registry_invalid")
+            kind = "missing"
+            if gid:
+                # 逆書込みOFFでも、親の照合には読取が必要。
+                if not _google_sync_enabled(env) and not token:
+                    token = await get_google_access_token(env, state)
+                kind = await _google_event_kind(env, token, gid, by_series=by_series) if token else "error"
+                if kind == "error":
+                    raise SettingsError("event_settings_registry_invalid")
+            if internal:
+                checked[did] = (page, kind)
+        except SettingsError:
+            raise
+        except Exception:
+            raise SettingsError("event_settings_unavailable") from None
+    return checked
+
+
 async def _apply_discord_event_diff(
     env, state, events: list[dict], *, upsert_runner=None, delete_runner=None,
     notify_runner=None,
@@ -1258,18 +1317,40 @@ async def _apply_discord_event_diff(
         current_snapshot[event_id] = _fingerprint(event)
 
     # 前回のスナップショットを取得
-    previous_snapshot = await state.get_discord_snapshot() if state.enabled() else {}
-    if not isinstance(previous_snapshot, dict):
-        previous_snapshot = {}
+    saved_snapshot = await state.get_discord_snapshot() if state.enabled() else {}
+    if not isinstance(saved_snapshot, dict):
+        saved_snapshot = {}
 
     creation_notices: dict = {}
     previous_missing: dict[str, str] = {}
+    saved_selections: dict[str, tuple[str, str, str]] = {}
     previous_snapshot, snapshot_ops = split_snapshot(
-        previous_snapshot, creation_notices=creation_notices, missing=previous_missing,
+        saved_snapshot, creation_notices=creation_notices, missing=previous_missing, selections=saved_selections,
     )
-    retired: set[str] = set()
+    retired: dict[str, str] = {}
+    by_series: dict[str, str] = {}
+    previous_selections: dict[str, tuple[str, str]] = {}
+    scope = ""
     try:
-        selected_google, known_google, rules = await discord_series(env, state, retired=retired, missing=previous_missing)
+        if saved_selections and _recurring_next_only(env):
+            scope = settings_scope(env)
+            for did, (old_scope, sid, gid) in saved_selections.items():
+                if did not in current_snapshot:
+                    if scope != old_scope:
+                        raise SettingsError("event_settings_registry_invalid")
+                    previous_missing[did] = gid
+                if scope == old_scope:
+                    previous_selections[did] = (sid, gid)
+        selected_google, known_google, rules = await discord_series(
+            env, state, retired=retired, missing=previous_missing, previous=previous_selections, by_series=by_series,
+        )
+        removed = {did: gid for did, (sid, gid) in previous_selections.items() if sid not in by_series}
+        # 旧snapshotに選出記録がなくても、設定済みの回はDOの紐付けを使える。
+        removed.update({did: selected_google[did] for did, sid in retired.items()
+                        if sid not in by_series and did in previous_snapshot})
+        await _check_removed_parents(env, state, removed, known_google, retired)
+        if by_series and selected_google and not scope:
+            scope = settings_scope(env)
     except SettingsError as exc:
         return {"ok": False, "error": str(exc), "processed_changes": 0}
     # 取り下げ済みのIDは、古いsnapshotや再試行キューからの逆同期にも使わない。
@@ -1293,7 +1374,7 @@ async def _apply_discord_event_diff(
         google_token = await get_google_access_token(env, state)
 
     # 一覧に一度も現れていない初回登録は、過去の指紋を作らず初出を待つ。
-    absent = selected_google.keys() - current_snapshot.keys() - withdrawn - retired
+    absent = selected_google.keys() - current_snapshot.keys() - withdrawn - retired.keys()
     missing = {eid: selected_google[eid] for eid in absent if eid in previous_snapshot
                and _should_treat_missing_event_as_delete(previous_snapshot[eid])}
     created_ids = [eid for eid in current_snapshot.keys() if eid not in previous_snapshot]
@@ -1377,6 +1458,9 @@ async def _apply_discord_event_diff(
         }
 
     merged_ops = []
+    check_deletes = _recurring_next_only(env) and state.enabled() and delete_runner is None
+    unbound_deletes = []
+    deferred = 0
     changed_ids = set(created_ids + updated_ids)
     # スナップショットを見て各イベントを作成/更新するか削除するか決める
     for event_id in merged_ids:
@@ -1386,6 +1470,18 @@ async def _apply_discord_event_diff(
                 and not _should_treat_missing_event_as_delete(previous_snapshot.get(event_id))):
             # 完了イベントは一覧から消えても同期先を削除せず、保留通知だけを破棄する。
             continue
+        if (op_type == "delete" and check_deletes and event_id not in selected_google
+                and (event_id not in previous_selections or previous_selections[event_id][0] not in by_series)):
+            if len(merged_ops) >= max_changes:
+                # 未照合のままdeleteへ変換せず、元の指紋と操作で次回も判定する。
+                if event_id in saved_snapshot:
+                    current_snapshot[event_id] = saved_snapshot[event_id]
+                if queued:
+                    held_ops.append(queued)
+                else:
+                    deferred += 1
+                continue
+            unbound_deletes.append(event_id)
         op: dict[str, Any] = {"op": op_type, "id": event_id}
         if op_type == "upsert":
             notification: dict[str, Any] | None = queued.get("notification")
@@ -1430,6 +1526,12 @@ async def _apply_discord_event_diff(
                     continue
                 op["op"] = "notify"
         merged_ops.append(op)
+
+    # 未照合の削除候補があれば、ほかの予定の更新・送信よりも先に検査する。
+    try:
+        checked_deletes = await _check_unbound_deletes(env, state, google_token, unbound_deletes, known_google, by_series)
+    except SettingsError as exc:
+        return {"ok": False, "error": str(exc), "processed_changes": 0}
 
     # 変更対象イベントを今回処理する分と残りに分ける
     target_ops = merged_ops[:max_changes]
@@ -1504,6 +1606,8 @@ async def _apply_discord_event_diff(
             try:
                 if event_id in selected_google:
                     ok = True
+                elif event_id in checked_deletes:
+                    ok = await delete(env, event_id, google_token, checked=checked_deletes[event_id])
                 else:
                     ok = await delete(env, event_id, google_token)
             except Exception:
@@ -1518,9 +1622,13 @@ async def _apply_discord_event_diff(
     if state.enabled():
         # queue保存に失敗したときは旧snapshotから差分を再検出できるようにする。
         await state.put_json_if_changed(queue_key, pending)
+        parents = {gid: sid for sid, gid in by_series.items() if gid}
+        selections = {did: (scope, parents[gid], gid) for did, gid in selected_google.items()
+                      if gid in parents and did not in withdrawn and did not in retired}
         await state.set_discord_snapshot(
             snapshot_with_pending(
                 current_snapshot, previous_snapshot, pending, creation_notices=creation_notices, missing=missing,
+                selections=selections,
             )
         )
         for rule, claim, original_hash, schedule_hash in confirmations:
@@ -1539,7 +1647,7 @@ async def _apply_discord_event_diff(
         "updated": len(updated_ids),
         "deleted": len(deleted_ids),
         "processed_changes": processed_count,
-        "pending_changes": len(pending),
+        "pending_changes": len(pending) + deferred,
         "missing_selected": len(missing),
         "max_changes_per_run": max_changes,
         "error_count": len(errors),

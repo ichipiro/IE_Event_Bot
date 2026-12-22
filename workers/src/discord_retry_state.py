@@ -1,15 +1,18 @@
 """snapshotとqueueの双方から未処理操作を復元する。"""
 
 import json
+import re
 from copy import deepcopy
 
 PENDING_FIELD = "_pending_sync"
 CREATION_NOTICE_FIELD = "_creation_notice"
 MISSING_FIELD = "_missing_selected"
+SELECTION_FIELD = "_selected_occurrence"
 
 
 def split_snapshot(
     snapshot: dict, *, creation_notices: dict | None = None, missing: dict[str, str] | None = None,
+    selections: dict[str, tuple[str, str, str]] | None = None,
 ) -> tuple[dict, list]:
     """保存済みの通知と残件を、イベントの指紋から取り除く。"""
     observed, pending = dict(snapshot), []
@@ -18,8 +21,17 @@ def split_snapshot(
             value = json.loads(text)
         except (TypeError, ValueError):
             continue  # 旧形式の扱いは通常の差分判定へ委ねる。
-        if not isinstance(value, dict) or not (value.keys() & {CREATION_NOTICE_FIELD, PENDING_FIELD, MISSING_FIELD}):
+        if not isinstance(value, dict) or not (value.keys() & {CREATION_NOTICE_FIELD, PENDING_FIELD, MISSING_FIELD, SELECTION_FIELD}):
             continue
+        if SELECTION_FIELD in value:
+            selection = value.pop(SELECTION_FIELD)
+            if (value.get("id") != event_id or not isinstance(selection, list) or len(selection) != 3
+                    or not all(isinstance(item, str) and item and item.strip() == item for item in selection)
+                    or not re.fullmatch(r"[0-9a-f]{64}", selection[0])
+                    or value.get(MISSING_FIELD, selection[2]) != selection[2]):
+                raise RuntimeError("discord_snapshot_selection_invalid")
+            if selections is not None:
+                selections[event_id] = (selection[0], selection[1], selection[2])
         if MISSING_FIELD in value:
             google_id = value.pop(MISSING_FIELD)
             if not isinstance(google_id, str) or not google_id.strip() or value.get("id") != event_id:
@@ -115,20 +127,21 @@ def merge_retry_ops(snapshot_ops: list, queue_ops: list) -> list:
 
 def snapshot_with_pending(
     current: dict, previous: dict, pending: list, *, creation_notices: dict | None = None,
-    missing: dict[str, str] | None = None,
+    missing: dict[str, str] | None = None, selections: dict[str, tuple[str, str, str]] | None = None,
 ) -> dict:
-    """指紋と作成通知、未処理の操作を1回のKV putにまとめる。"""
+    """指紋と選出回、作成通知、未処理の操作を1回のKV putにまとめる。"""
     snapshot = dict(current)
     for event_id, google_id in (missing or {}).items():
         # queueだけ届いた場合も、初めて一覧に載る予定と区別する。日時や投稿IDは推測しない。
         held: dict = json.loads(previous[event_id]) if event_id in previous else {"id": event_id}
         held[MISSING_FIELD] = google_id
         snapshot[event_id] = json.dumps(held, sort_keys=True, ensure_ascii=False)
-    for event_id, notice in (creation_notices or {}).items():
-        if event_id in snapshot:
-            value = json.loads(snapshot[event_id])
-            value[CREATION_NOTICE_FIELD] = notice
-            snapshot[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    for field, records in ((SELECTION_FIELD, selections), (CREATION_NOTICE_FIELD, creation_notices)):
+        for event_id, record in (records or {}).items():
+            if event_id in snapshot:
+                value = json.loads(snapshot[event_id])
+                value[field] = record
+                snapshot[event_id] = json.dumps(value, sort_keys=True, ensure_ascii=False)
     for op in pending:
         event_id = op["id"]
         text = snapshot.get(event_id, previous.get(event_id))

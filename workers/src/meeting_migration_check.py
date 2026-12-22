@@ -202,10 +202,12 @@ async def check_poll(state, events: list[dict]) -> list[dict]:
     private, retired = set(), set()
     for sid, rule in (await state.get_series_rules()).items():
         retired.update(did for _, did in rule.retired)
-        if series.get(sid, {}).get("selected_id") == rule.google_id:
-            # 一覧の一時欠落を削除とみなすと、復帰時に作成通知と返信先を失う。
-            if rule.discord_id not in live:
-                raise MigrationBlocked("meeting_discord_mismatch")
+        if series.get(sid, {}).get("selected_id") != rule.google_id:
+            # 次回がないと設定の紐付けは最終回に残るが、通知対象には戻さない。
+            retired.add(rule.discord_id)
+            continue
+        if rule.discord_id not in live:
+            raise MigrationBlocked("meeting_discord_mismatch")
         private.add(rule.discord_id)
     notices = {}
     snapshot, pending = split_snapshot(await state.get_discord_snapshot(), creation_notices=notices)

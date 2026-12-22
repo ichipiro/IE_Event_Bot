@@ -331,11 +331,13 @@ def test_stale_creation_retry_cannot_repost_after_gap(monkeypatch, rescheduled):
 
 
 @pytest.mark.parametrize("key", ["sync:google_recurring", "map:gcal_discord"])
-def test_gap_is_not_a_deletion_when_index_is_unavailable(monkeypatch, key):
+@pytest.mark.parametrize("first_gap", [False, True])
+def test_gap_is_not_a_deletion_when_index_is_unavailable(monkeypatch, key, first_gap):
     env, events, calls, _ = prepare_recurring(monkeypatch)
     assert poll(env)["ok"]
     event = events.pop()
-    assert poll(env)["missing_selected"] == 1
+    if not first_gap:
+        assert poll(env)["missing_selected"] == 1
     kv = env.STATE_KV.data
     snapshot = kv["discord:snapshot"]
     index = kv.pop(key)
@@ -347,6 +349,165 @@ def test_gap_is_not_a_deletion_when_index_is_unavailable(monkeypatch, key):
     kv[key] = index
     assert poll(env)["ok"] and len(calls["post"]) == 2
     assert calls["post"][-1]["message_reference"]["message_id"] == "message-1"
+
+
+@pytest.mark.parametrize("key", ["sync:google_recurring", "map:gcal_discord", "different_parent"])
+def test_first_gap_with_partial_index_preserves_pending_reply(monkeypatch, key):
+    env, events, calls, failures = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    change_schedule(events[0])
+    failures["post"] = 1
+    assert poll(env)["pending_changes"] == 1
+    event = events.pop()
+    kv = env.STATE_KV.data
+    different_parent = key == "different_parent"
+    if different_parent:
+        key = "sync:google_recurring"
+    snapshot, pending, index = kv["discord:snapshot"], kv[QUEUE], kv[key]
+    data = json.loads(index)
+    if different_parent:
+        data["series"]["other"] = {"selected_id": "google-occurrence"}
+        data["series"]["google-series"]["selected_id"] = ""
+    elif key == "sync:google_recurring":
+        del data["series"]["google-series"]
+    else:
+        del data["google-occurrence"]
+    kv[key] = json.dumps(data)
+    assert not poll(env)["ok"]
+    assert not calls["delete"] and (kv["discord:snapshot"], kv[QUEUE]) == (snapshot, pending)
+    kv[key] = index
+    assert poll(env)["missing_selected"] == 1
+    events.append(event)
+    assert poll(env)["pending_changes"] == 0
+    assert len(calls["post"]) == 3 and calls["post"][-1] == calls["post"][-2]
+    assert calls["post"][-1]["message_reference"]["message_id"] == "message-1"
+
+
+def test_wrong_calendar_registry_cannot_turn_first_gap_into_delete(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    event = events.pop()
+    previous = env.STATE_KV.data["discord:snapshot"]
+    select_occurrence(env, calendar_id="different-calendar")
+    assert not poll(env)["ok"]
+    assert not calls["delete"] and env.STATE_KV.data["discord:snapshot"] == previous
+    select_occurrence(env)
+    events.append(event)
+    assert poll(env)["created"] == 0 and len(calls["post"]) == 1
+
+
+@pytest.mark.parametrize("scope_key", ["GOOGLE_CALENDAR_ID", "DISCORD_GUILD_ID"])
+def test_new_scope_does_not_compare_selection_with_old_parent(monkeypatch, scope_key):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    setattr(env, scope_key, "new-scope")
+    state = StateStore(env)
+    asyncio.run(state.put_json("sync:google_recurring", {
+        "version": 1, "calendar_id": env.GOOGLE_CALENDAR_ID,
+        "series": {"new-series": {"selected_id": "google-occurrence"}},
+    }))
+    assert poll(env)["ok"] and len(calls["post"]) == 1
+    saved = json.loads(asyncio.run(state.get_discord_snapshot())[events[0]["id"]])
+    assert saved["_selected_occurrence"][1:] == ["new-series", "google-occurrence"]
+
+
+def test_legacy_gap_keeps_original_until_delete_budget_is_available(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    env.DISCORD_NOTION_MAX_CHANGES_PER_RUN = "1"
+    assert poll(env)["ok"]
+    state = StateStore(env)
+    event = events.pop()
+    snapshot = asyncio.run(state.get_discord_snapshot())
+    row = json.loads(snapshot[event["id"]])
+    del row["_selected_occurrence"]
+    asyncio.run(state.set_discord_snapshot({event["id"]: json.dumps(row, sort_keys=True, ensure_ascii=False)}))
+    asyncio.run(state.put_json("sync:google_recurring", {"version": 1, "calendar_id": env.GOOGLE_CALENDAR_ID, "series": {}}))
+    events.append({"id": "single", "name": "交流会", "status": 1})
+    reads = []
+
+    async def token(*_args):
+        reads.append(True)
+        return None
+
+    monkeypatch.setattr(sync, "get_google_access_token", token)
+    result = poll(env)
+    assert result["ok"] and result["pending_changes"] == 1 and calls["upsert"] == ["single"]
+    assert not reads and not calls["delete"]
+    saved = asyncio.run(state.get_discord_snapshot())
+    assert json.loads(saved[event["id"]]) == row
+    select_occurrence(env)
+    events.append(event)
+    assert poll(env)["created"] == 0 and len(calls["post"]) == 2
+
+
+@pytest.mark.parametrize("unregistered", [False, True])
+def test_single_deletion_checks_google_and_internal_page_only_once(monkeypatch, unregistered):
+    api = VisibilityAPI(monkeypatch)
+    api.env.GOOGLE_RECURRING_NEXT_ONLY = "true"
+    if unregistered:
+        # 開始済みでDiscordに登録しなかった別系列。単発の身元は内部ページから確認できる。
+        select_occurrence(api.env)
+        asyncio.run(StateStore(api.env).set_gcal_discord_map({}))
+    assert api.poll()["ok"]
+    api.requests.clear()
+    api.events.clear()
+    reads = []
+
+    async def fetch(url, options):
+        if "googleapis.com" in url and options["method"] == "GET":
+            reads.append(url)
+            return Response(json.dumps({"id": "google-1", "status": "confirmed"}))
+        return await api.fetch(url, options)
+
+    monkeypatch.setattr(sync, "fetch", fetch)
+    assert api.poll()["ok"] and not api.google and not api.public_pages()
+    queries = [url for _, url, _ in api.requests if url.endswith("/query") and api.env.NOTION_EVENT_INTERNAL_ID in url]
+    assert len(queries) == len(reads) == 1
+
+
+def test_registration_off_does_not_block_unrelated_single_deletion(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    env.EVENT_SETTINGS_ENABLED = "true"
+    env.SYNC_COORDINATOR = make_sync_coordinator_namespace()
+    state = StateStore(env)
+    asyncio.run(state.save_series_rule("google-series", 0, EventOptions(discord=False)))
+    asyncio.run(state.set_gcal_discord_map({}))
+    events[:] = [{"id": "single", "name": "交流会", "status": 1}]
+    assert poll(env)["ok"]
+    events.clear()
+    assert poll(env)["ok"] and calls["delete"] == ["single"]
+
+
+def test_delayed_indexes_do_not_erase_deferred_selection(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    env.DISCORD_NOTION_MAX_CHANGES_PER_RUN = "1"
+    assert poll(env)["ok"]
+    event = events.pop()
+    kv = env.STATE_KV.data
+    before = json.loads(kv["discord:snapshot"])[event["id"]]
+    state = StateStore(env)
+    asyncio.run(state.set_gcal_discord_map({}))
+    asyncio.run(state.put_json("sync:google_recurring", {"version": 1, "calendar_id": env.GOOGLE_CALENDAR_ID, "series": {}}))
+    events.append({"id": "single", "name": "交流会", "status": 1})
+    result = poll(env)
+    assert result["ok"] and result["pending_changes"] == 1 and not calls["delete"]
+    assert json.loads(kv["discord:snapshot"])[event["id"]] == before
+    select_occurrence(env)
+    assert poll(env)["missing_selected"] == 1
+    events.append(event)
+    assert poll(env)["created"] == 0 and len(calls["post"]) == 2
+
+
+def test_parent_cancellation_retires_unconfigured_selection(monkeypatch):
+    env, events, calls, _ = prepare_recurring(monkeypatch)
+    assert poll(env)["ok"]
+    events.clear()
+    assert poll(env)["missing_selected"] == 1
+    state = StateStore(env)
+    asyncio.run(state.set_gcal_discord_map({}))
+    asyncio.run(state.put_json("sync:google_recurring", {"version": 1, "calendar_id": env.GOOGLE_CALENDAR_ID, "series": {}}))
+    assert poll(env)["ok"] and not asyncio.run(state.get_discord_snapshot())
+    assert calls["delete"] == ["event-0"] and len(calls["post"]) == 1
 
 
 def test_first_listing_after_registration_still_creates_once(monkeypatch):

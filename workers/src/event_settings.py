@@ -308,7 +308,8 @@ async def settings_action(storage, payload: dict, *, locked: bool, migrating: bo
 
 
 async def discord_series(
-    env, state, *, retired: set[str] | None = None, missing: dict[str, str] | None = None,
+    env, state, *, retired: dict[str, str] | None = None, missing: dict[str, str] | None = None,
+    previous: dict[str, tuple[str, str]] | None = None, by_series: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, SeriesRule]]:
     """現在の選出回・既知の対応・設定をDiscord予定IDで引く。"""
     rules = await state.get_series_rules() if settings_enabled(env) else {}
@@ -319,9 +320,9 @@ async def discord_series(
         return {}, {}, {}
     registry = await state.get_json("sync:google_recurring", {})
     selected, by_discord = {}, {}
+    calendar = str(getattr(env, "GOOGLE_CALENDAR_ID", "")).strip()
     current = (isinstance(registry, dict) and registry.get("version") == 1
-               and registry.get("calendar_id") == str(getattr(env, "GOOGLE_CALENDAR_ID", "")).strip()
-               and isinstance(registry.get("series"), dict))
+               and registry.get("calendar_id") == calendar and isinstance(registry.get("series"), dict))
     # 台帳だけが未反映でも、対応表とDOの矛盾を見落とさない。
     mapping = await state.get_gcal_discord_map() if current or settings_enabled(env) else {}
     known = {str(did): str(gid) for gid, did in mapping.items() if gid and did}
@@ -333,7 +334,11 @@ async def discord_series(
                 if series_id in rules:
                     raise SettingsError("event_settings_registry_invalid")
                 continue
-            google_id = entry.get("selected_id")
+            google_id = entry["selected_id"]
+            if by_series is not None:
+                # 登録OFFの開催回は、対応表未到着の候補に含めない。
+                rule = rules.get(series_id)
+                by_series[series_id] = google_id if not rule or rule.options.discord else ""
             discord_id = mapping.get(google_id) if google_id else None
             if discord_id:
                 selected[discord_id] = google_id
@@ -353,7 +358,7 @@ async def discord_series(
                 # DOより古い台帳で新しい回を取り下げ扱いにすると、初回の作成通知が消える。
                 raise SettingsError("event_settings_registry_invalid")
             if retired is not None and ended:
-                retired.add(discord_id)
+                retired[discord_id] = sid
             selected[discord_id] = rule.google_id
             by_discord[discord_id] = rule
             if rule.meeting and ended:
@@ -363,13 +368,20 @@ async def discord_series(
             by_discord[did] = replace(rule, options=replace(rule.options, discord=False))
         if rule.withdrawn_id:
             by_discord[rule.withdrawn_id] = replace(rule, options=replace(rule.options, discord=False))
-    if missing:
-        # 対応表の欠落だけで取消とは判定できない。台帳で同じ回が選出中なら紐付けも必要。
+    if isinstance(registry, dict) and registry.get("calendar_id", calendar) != calendar:
+        previous = None  # 別Calendarの選出履歴は新しい台帳と照合しない。
+    if missing or previous:
+        # 初回の一覧欠落でも、索引の片方だけが古い状態を取消や選出切替と区別する。
         if not current:
             raise SettingsError("event_settings_registry_invalid")
         validate_registry(registry)
-        active = {entry["selected_id"] for entry in registry["series"].values()}
-        for did, gid in missing.items():
+        active = {entry["selected_id"]: sid for sid, entry in registry["series"].items() if entry["selected_id"]}
+        observed = dict(missing or {})
+        for did, (sid, gid) in (previous or {}).items():
+            if active.get(gid, sid) != sid:
+                raise SettingsError("event_settings_registry_invalid")
+            observed[did] = gid
+        for did, gid in observed.items():
             if known.get(did, gid) != gid or selected.get(did, gid) != gid:
                 raise SettingsError("event_settings_registry_invalid")
             if did in by_discord and not by_discord[did].options.discord:

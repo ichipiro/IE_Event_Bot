@@ -86,7 +86,9 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 
 作成通知の投稿後は、元のチャンネルとメッセージの ID を `discord:snapshot` のイベントごとの `_creation_notice` に保存する。この情報を除いた指紋でイベントの差分を判定する。日程変更通知は同じチャンネルの元投稿だけに返信し、返信先の ID が確定した未送信の通知は `reply_to` として保持する。未投稿の変更通知は最新の日程だけを残し、投稿が成功した時点で完了とする。
 
-選出中の既存回が Discord 一覧から欠落した場合、`discord:snapshot` の該当行に `_missing_selected` として Google 開催回 ID を記録する。イベント指紋からは `_missing_selected`、`_creation_notice`、`_pending_sync` を除く。保留操作は `_pending_sync` と `sync:discord_notion_queue` の両方に残す。初回掲載待ちには欠落印を付けない。旧版は欠落印を解釈しないため、保留中の切り戻し前に両方の状態を確認する。
+選出中の回は `discord:snapshot` の該当行に `_selected_occurrence: [scope, シリーズID, Google開催回ID]` を保存する。`scope` はシリーズ設定と同じ Calendar・Guild の指紋。初めて一覧から消えた時点でも前回の選出と台帳・対応表を照合できる。旧形式の行にこの項目がないことは、単発予定の証明にならない。
+
+選出中の既存回が Discord 一覧から欠落した場合、`_missing_selected` に同じ Google 開催回 ID を記録する。イベント指紋からは `_selected_occurrence`、`_missing_selected`、`_creation_notice`、`_pending_sync` を除く。保留操作は `_pending_sync` と `sync:discord_notion_queue` の両方に残す。初回掲載待ちには欠落印を付けない。旧版は選出記録や欠落印を解釈しないため、切り戻し前に snapshot と queue を確認する。
 
 旧E2E実装の `e2e:google_calendar_crud`、`e2e:discord_crud`、`e2e:notion_crud` がKVに残っている場合、新しいE2E probeは外部操作前に停止する。値を応答へ出さず、既存資源のcleanup状態を人が確認して旧キーを処理するまで自動移行しない。
 

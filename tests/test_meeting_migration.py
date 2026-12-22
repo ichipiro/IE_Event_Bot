@@ -1432,6 +1432,35 @@ def test_old_meeting_cannot_remind_the_public_after_rollover(scenario, monkeypat
         assert status == 503 and reminder.status == 503 and s.phase() == "busy"
 
 
+@pytest.mark.parametrize("already_delayed", [False, True])
+def test_running_stops_before_notifying_unselected_last_meeting(scenario, monkeypatch, already_delayed):
+    s = scenario
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    s.instances = {"first": s.instances["first"]}
+    s.discord[_EVENT].update(scheduled_start_time="2099-04-15T04:05:00Z", scheduled_end_time="2099-04-15T05:05:00Z")
+    if already_delayed:
+        assert _request(s.worker, "/sync/discord-notion").status == 200
+    s.now = datetime.fromisoformat("2099-04-14T13:00:00+09:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return s.now.astimezone(tz)
+
+    monkeypatch.setattr(jobs, "datetime", Clock)
+    kv = s.worker.env.STATE_KV.data
+    snapshot, count = kv[_SNAPSHOT], len(s.messages)
+    status, _ = s.manual()
+    assert not json.loads(kv[RECURRING_STATE_KEY])["series"][_SERIES]["selected_id"]
+    changed = len(s.messages) - count
+    reminder = _request(s.worker, "/jobs/reminder")
+    assert (changed, len(s.messages) - count - changed) == (0, 0)
+    assert status == reminder.status == 503 and s.phase() == "busy"
+    assert kv[_SNAPSHOT] == snapshot and "reminder_cache" not in kv
+
+
 def test_edited_previous_meeting_is_not_public_on_rollover(scenario):
     s = scenario
     s.worker.env.DISCORD_TO_GOOGLE_SYNC_ENABLED = "false"
@@ -1470,6 +1499,81 @@ def test_missing_ordinary_selection_also_stops_migration_poll(monkeypatch):
     assert s.phase() == "busy" and kv[_SNAPSHOT] == before
 
 
+@pytest.mark.parametrize("lag", ["map:gcal_discord", RECURRING_STATE_KEY, "both", "all"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_first_gap_with_partial_index_keeps_ordinary_pages_and_original(monkeypatch, lag, legacy):
+    s = MigrationScenario(monkeypatch, mixed=True)
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    assert s.resume(s.check(), _COMPLETE).status == 200
+    env = s.worker.env
+    del env.MEETING_MIGRATION_START, env.MEETING_MIGRATION_EXPECTED
+    kv = env.STATE_KV
+    did = json.loads(kv.data["map:gcal_discord"])["public"]
+    row = json.loads(json.loads(kv.data[_SNAPSHOT])[did])
+    if legacy:
+        # 旧版の指紋と元投稿しかない場合を再現する。
+        row.pop("_selected_occurrence", None)
+        _change_json(s, _SNAPSHOT, lambda obj: obj.update({did: json.dumps(row, sort_keys=True, ensure_ascii=False)}))
+    else:
+        assert row["_selected_occurrence"] == [settings_scope(env), "course", "public"]
+    snapshot, pending = kv.data[_SNAPSHOT], kv.data[_QUEUE]
+    before = deepcopy(s.notion)
+    count = len(s.messages)
+    get, discord = kv.get, s.discord_api
+
+    async def lagging_index(key):
+        value = await get(key)
+        if key == "map:gcal_notion" and lag == "all":
+            return json.dumps({"internal": {}, "external": {}})
+        if key not in (RECURRING_STATE_KEY, "map:gcal_discord") or lag not in (key, "both", "all"):
+            return value
+        data = json.loads(value)
+        if key == RECURRING_STATE_KEY:
+            del data["series"]["course"]
+        else:
+            del data["public"]
+        return json.dumps(data)
+
+    def lagging_list(method, path, body):
+        if method == "GET" and path == recurring.DISCORD_EVENTS_PATH:
+            return recurring.response([event for key, event in s.discord.items() if key != did])
+        return discord(method, path, body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kv, "get", lagging_index)
+        patch.setattr(s, "discord_api", lagging_list)
+        failed = _request(s.worker, "/sync/discord-notion")
+        assert s.notion == before and not s.deletes
+        assert failed.status == 500 and asyncio.run(failed.json())["error"] == "event_settings_registry_invalid"
+        assert (kv.data[_SNAPSHOT], kv.data[_QUEUE]) == (snapshot, pending)
+    returned = _request(s.worker, "/sync/discord-notion")
+    assert returned.status == 200 and asyncio.run(returned.json())["created"] == 0
+    assert s.notion == before and len(s.messages) == count
+
+
+def test_unselected_single_deletion_still_works_with_google_writes_off(monkeypatch):
+    s = MigrationScenario(monkeypatch, mixed=True)
+    s.configure()
+    assert s.resume(s.check()).status == 200
+    s.run_manual()
+    assert s.resume(s.check(), _COMPLETE).status == 200
+    env = s.worker.env
+    del env.MEETING_MIGRATION_START, env.MEETING_MIGRATION_EXPECTED
+    env.DISCORD_TO_GOOGLE_SYNC_ENABLED = "false"
+    kv = env.STATE_KV.data
+    did = json.loads(kv["map:gcal_discord"])["single"]
+    s.discord.pop(did)
+    s.calls.clear()
+    assert _request(s.worker, "/sync/discord-notion").status == 200
+    assert did not in json.loads(kv[_SNAPSHOT])
+    archived = [page for page in s.notion.values() if page.get("archived")]
+    assert len(archived) == 2 and all(google_apply_sync._notion_extract_rich_text(page, "GoogleイベントID") == "single"
+                                      for page in archived)
+    assert not any(method != "GET" and "googleapis.com" in url for method, url in s.calls)
+
+
 @pytest.fixture
 def migrated(scenario):
     s = scenario
@@ -1480,6 +1584,25 @@ def migrated(scenario):
     assert s.resume(s.check(), _COMPLETE).status == 200
     del env.MEETING_MIGRATION_EXPECTED, env.MEETING_MIGRATION_START
     return s
+
+
+@pytest.mark.parametrize("lag", ["registry", "both", "all"])
+def test_missing_parent_does_not_discard_legacy_meeting_notice(migrated, lag):
+    s = migrated
+    kv = s.worker.env.STATE_KV.data
+    row = json.loads(json.loads(kv[_SNAPSHOT])[_EVENT])
+    row.pop("_selected_occurrence", None)
+    _change_json(s, _SNAPSHOT, lambda obj: obj.update({_EVENT: json.dumps(row, sort_keys=True, ensure_ascii=False)}))
+    snapshot = kv[_SNAPSHOT]
+    s.discord.clear()
+    _change_json(s, RECURRING_STATE_KEY, lambda obj: obj["series"].pop(_SERIES))
+    if lag != "registry":
+        kv["map:gcal_discord"] = "{}"
+    if lag == "all":
+        kv["map:gcal_notion"] = "{}"
+    result = _request(s.worker, "/sync/discord-notion")
+    assert kv[_SNAPSHOT] == snapshot and result.status == 500
+    assert len(s.messages) == 1 and not s.page.get("archived")
 
 
 def test_missing_legacy_snapshot_is_not_first_registration(migrated):

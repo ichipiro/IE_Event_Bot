@@ -17,10 +17,13 @@
 | Activity の `GET /activity` | Discord API で起動中のインスタンスと対象サーバーを照合 |
 | `/sync/*`、`/gcal/sync` | `_authorized()` |
 | `POST /admin/history-backfill` | 期限付きの専用 Bearer |
+| `POST /admin/meeting-migration/*` | 移行時のみ `_authorized()`。`resume`・`recover`・`complete` は点検時の `X-Migration-Digest` も必須 |
 | その他の `/admin/*` | `_authorized()` |
 | `/jobs/*` | `_authorized()` |
 
 `_authorized()` は `INTERNAL_API_TOKEN` が未設定、空、欠落、不一致のいずれでも認可に失敗し、処理開始前に `401` を返す。
+
+[旧定例会の移行](BACKEND.md#旧定例会の移行)の管理応答は `no-store`。`status` は段階と Webhook 件数、`check` はさらに照合件数・次の操作・遷移先・ダイジェストを返す。ダイジェストは認証の代替ではない。別の操作や実行世代に流用せず、公開ログに残さない。停止中も `/event-settings` の登録には管理用 Bearer、保存には通常の署名・権限検証が必要。`resume` 後の設定変更は DO が拒否する。公開画面の停止は Notion の共有や Discord サーバー内での閲覧を制限しない。
 
 `/admin/history-backfill` は専用 Bearer の SHA-256 と有効期限で認証する。設定がない場合や認証に失敗した場合は `404` を返す。プレビューに内部イベントの情報が含まれるため、応答のキャッシュを無効にする。適用前に同期ロックを取得し、各書き込み直前にロックの所有者と残存時間を確認する。[単発取り込みの実行手順](BACKEND.md#worker-の管理-api-から実行する場合)
 

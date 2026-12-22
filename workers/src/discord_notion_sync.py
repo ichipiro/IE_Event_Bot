@@ -2,6 +2,7 @@ import json
 import asyncio
 import math
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -21,6 +22,7 @@ from notion_schedule_store import (
 )
 from state import StateStore
 
+_BeforeApply = Callable[[str, dict | None, dict | None], Awaitable[None]]
 _DISCORD_GET_ATTEMPTS = 4
 _DISCORD_MAX_RETRY_DELAY = 10.0
 _DISCORD_USER_AGENT = "DiscordBot (https://github.com/lycanthr0pes/IE_Event_Bot_fork, 1.0)"
@@ -484,15 +486,16 @@ async def _list_discord_scheduled_events(env):
 
 async def _discord_send_message(
     env, channel_id: str, content: str, allowed_mentions=None, *, reply_to: str | None = None,
+    require_reply: bool = False,
 ) -> str | None:
     """Discord チャンネルへ投稿し、message_id を返す。"""
-    if not channel_id or not content:
+    if not channel_id or not content or (require_reply and not reply_to):
         return None
     payload: dict[str, Any] = {"content": content}
     if allowed_mentions is not None:
         payload["allowed_mentions"] = allowed_mentions
     if reply_to:
-        payload["message_reference"] = {"message_id": reply_to, "fail_if_not_exists": False}
+        payload["message_reference"] = {"message_id": reply_to, "fail_if_not_exists": require_reply}
     result, _status = await _discord_api_request(
         env,
         "POST",
@@ -949,6 +952,7 @@ async def _sync_discord_event_upsert(
     new_google_event_id: str | None = None,
     before_google_create=None,
     before_internal_create=None,
+    before_apply: _BeforeApply | None = None,
 ) -> bool:
     """
     Discordの単一イベントを Notion/Google に同期する。
@@ -1009,6 +1013,9 @@ async def _sync_discord_event_upsert(
         await _pending_notion_edit(env, internal_page, google_event_id, event)
         if internal_page and google_event_id else None
     )
+
+    if before_apply:
+        await before_apply(event_id, internal_page, external_page)
 
     # Google 同期（有効時）: 既存IDがあれば更新、なければ作成
     if _google_sync_enabled(env) and google_token:
@@ -1116,6 +1123,7 @@ async def _sync_discord_event_upsert(
 async def _sync_discord_event_delete(
     env, event_id: str, google_token: str | None, *,
     expected_internal_page_id: str | None = None,
+    before_apply: _BeforeApply | None = None,
 ) -> bool:
     """
     Discord から削除されたイベントを Google/Notion から除去する。
@@ -1130,8 +1138,14 @@ async def _sync_discord_event_delete(
         return False
     if expected_internal_page_id is not None and not internal_db:
         return False
+    internal_page = await _notion_query_by_message_id(env, internal_db, event_id) if internal_db else None
+    external_page = None
+    if before_apply:
+        # 移行中は内部を消す前に両方の参照を確認し、照合したページをそのまま使う。
+        if external_db:
+            external_page = await _notion_query_by_message_id(env, external_db, event_id)
+        await before_apply(event_id, internal_page, external_page)
     if internal_db:
-        internal_page = await _notion_query_by_message_id(env, internal_db, event_id)
         if expected_internal_page_id is not None and (
             not internal_page or internal_page.get("id") != expected_internal_page_id
         ):
@@ -1144,10 +1158,10 @@ async def _sync_discord_event_delete(
                 return False
         if internal_page and not await _notion_archive_page(env, internal_page.get("id")):
             return False
-    if external_db:
+    if external_db and not before_apply:
         external_page = await _notion_query_by_message_id(env, external_db, event_id)
-        if external_page and not await _notion_archive_page(env, external_page.get("id")):
-            return False
+    if external_page and not await _notion_archive_page(env, external_page.get("id")):
+        return False
     return True
 
 

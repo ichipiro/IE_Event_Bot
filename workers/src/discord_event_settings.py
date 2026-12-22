@@ -1,13 +1,15 @@
 """署名・サーバー照合後の /event-settings。操作ごとに権限と設定版を再確認する。"""
 
 import hashlib
+import json
 import re
 from dataclasses import replace
 from datetime import datetime
 
 from discord_calendar_data import CALENDAR_TIMEZONE
-from event_settings import EventOptions, SeriesRule, SettingsError, settings_enabled, settings_scope
+from event_settings import EventOptions, SeriesRule, SettingsError, selected_binding, settings_enabled, settings_scope
 from google_recurring import RECURRING_STATE_KEY
+from meeting_migration import enabled as migrating
 from state import StateStore
 
 
@@ -193,7 +195,17 @@ async def settings_view(env, user: str, data: dict) -> dict:
             or not isinstance(registry.get("series"), dict)):
         raise SettingsError("invalid_registry")
     entries = {}
+    legacy = migrating(env) and any(not row.get("title") for row in registry["series"].values())
+    mapping = await state.get_gcal_discord_map() if legacy else {}
+    snapshot = await state.get_discord_snapshot() if legacy else {}
     for sid, entry in registry["series"].items():
+        if legacy and not entry.get("title"):
+            # 旧台帳の件名は選出回に一意に対応するsnapshotから表示だけ補い、KVへ書き戻さない。
+            did = selected_binding(entry, mapping)["discord_id"]
+            if did and did in snapshot:
+                row = json.loads(snapshot[did])
+                if row.get("id") == did and isinstance(row.get("name"), str):
+                    entry = {**entry, "title": row["name"]}
         # Discordの100文字制限内に収め、一覧の並び替えで操作対象を変えない。
         digest = hashlib.sha256(f"{scope}:{sid}".encode()).hexdigest()[:20]
         if digest in entries:

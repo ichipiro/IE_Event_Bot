@@ -185,15 +185,30 @@ class SyncCoordinator(DurableObject):
         action = str(payload.get("action") or "").strip().lower()
         now = time.time()
 
+        if action == "meeting_migration":
+            from meeting_migration import coordinator
+            lock = _decode_lock_record(await self.ctx.storage.get("lock"))
+            return await coordinator(self.env, self.ctx.storage, payload, lock)
+
         if action in ("get_event_settings", "save_event_settings", "bind_event_settings", "record_event_registration"):
             from event_settings import settings_action
+            from meeting_migration import settings_frozen
             lock = _decode_lock_record(await self.ctx.storage.get("lock")) if action == "save_event_settings" else {}
-            return await settings_action(self.ctx.storage, payload, locked=float(lock.get("expires_at") or 0) > now)
+            locked = float(lock.get("expires_at") or 0) > now
+            if action == "save_event_settings" and await settings_frozen(self.env, self.ctx.storage):
+                return {"ok": False, "error": "meeting_settings_frozen"}, 409
+            return await settings_action(self.ctx.storage, payload, locked=locked)
 
         if action in ("save_activity_month", "load_activity_month"):
             from discord_calendar_launch import activity_month_action
             return await activity_month_action(self.ctx.storage, action, payload, now)
 
+        if action == "google_webhook_capacity":
+            from google_webhook_queue import read_queue
+            pending = await read_queue(self.ctx.storage)
+            if not isinstance(pending, dict):
+                return {"ok": False}, 503
+            return {"ok": True, "pending": len(pending)}, 200
         if action == "enqueue_google_webhook":
             from google_webhook_queue import queue_action
             return await queue_action(self.ctx.storage, payload)
@@ -203,6 +218,10 @@ class SyncCoordinator(DurableObject):
 
         # ロック要求処理
         if action == "acquire":
+            # 配信切替前のWorkerに新しい同期を開始させない。
+            from meeting_migration import enabled, session
+            if enabled(self.env) and payload.get("migration") != session(self.env):
+                return {"ok": False, "locked": True}, 409
             # 既存ロックが有効かつ他owner保有中なら 409 で拒否。
             owner = str(payload.get("owner") or f"owner-{uuid4()}")
             # ロックの有効秒数を決める

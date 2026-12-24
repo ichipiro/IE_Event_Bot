@@ -185,12 +185,17 @@ def check_ended_changes(series: dict, events: list[dict], *, queued: bool = Fals
             raise RecurringError("google_recurring_review_required")
 
 
-def check_meeting_changes(rules: dict[str, SeriesRule], events: list[dict], *, raw: bool = False) -> None:
+def check_meeting_changes(
+    rules: dict[str, SeriesRule], events: list[dict], *, series: dict | None = None, raw: bool = False,
+) -> None:
     """親の削除で台帳から行が消えた後も、移行時の系列と旧回を照合する。"""
     for sid, rule in rules.items():
         if not rule.meeting:
             continue
         known = {sid, rule.google_id, *(gid for gid, _ in rule.retired)}
+        if rule.setup_pending and series and sid in series:
+            # 設定待ちの次回はDOに紐付けず、選出台帳だけが更新される。
+            known.add(series[sid]["selected_id"])
         for event in events:
             gid, parent = event.get("id"), event.get("recurringEventId")
             uid = event.get("iCalUID")
@@ -214,7 +219,7 @@ async def select_recurring_events(
     """通常予定と選出回の変更だけを返し、保存は呼出元の適用成功後へ委ねる。"""
     series = candidate["series"]
     check_ended_changes(series, events)
-    check_meeting_changes(rules or {}, events, raw=True)
+    check_meeting_changes(rules or {}, events, series=series, raw=True)
     incoming: dict[str, list[dict]] = {}
     selected_events = []
     cancelled_ids = set()
@@ -248,6 +253,10 @@ async def select_recurring_events(
             incoming.setdefault(series_id, []).append(event)
             if event.get("status") == "cancelled" and event_id == series[series_id]["selected_id"]:
                 cancel_selected(series_id, series[series_id])
+            continue
+        if event.get("status") == "cancelled" and rules and event_id in rules and rules[event_id].setup_pending:
+            # 重複窓に同じ親取消が残っても、台帳から消えた親を単発の削除には渡さない。
+            series.pop(event_id, None)
             continue
         if event.get("recurrence") or event_id in series:
             if event.get("status") == "cancelled" or not event.get("recurrence"):

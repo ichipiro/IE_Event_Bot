@@ -414,7 +414,7 @@ def _queue_schedule_notice(delivery, event: dict, previous, channel_id: str):
     return delivery
 
 
-async def _discord_api_request(env, method: str, path: str, payload=None):
+async def _discord_api_request(env, method: str, path: str, payload=None, *, retry_rate_limit: bool = True):
     """
     Discord REST API の共通ラッパー。
     返り値: (response_json_or_none, status_code)
@@ -450,7 +450,7 @@ async def _discord_api_request(env, method: str, path: str, payload=None):
         # レスポンス読み取り
         status = int(response.status)
         text = await response.text()
-        if status == 429 and method.upper() == "GET" and attempt + 1 < _DISCORD_GET_ATTEMPTS:
+        if retry_rate_limit and status == 429 and method.upper() == "GET" and attempt + 1 < _DISCORD_GET_ATTEMPTS:
             try:
                 data = json.loads(text)
                 delay = float(data.get("retry_after"))
@@ -471,7 +471,7 @@ async def _discord_api_request(env, method: str, path: str, payload=None):
     return None, 429
 
 
-async def _list_discord_scheduled_events(env):
+async def _list_discord_scheduled_events(env, *, strict: bool = False):
     """
     ギルド(サーバ)のイベント一覧を取得する。
     """
@@ -482,8 +482,9 @@ async def _list_discord_scheduled_events(env):
         env,
         "GET",
         f"/guilds/{guild_id}/scheduled-events?with_user_count=false",
+        retry_rate_limit=not strict,
     )
-    if not isinstance(result, list):
+    if not isinstance(result, list) or (strict and _status != 200):
         status = int(_status or 0)
         if status >= 400:
             return None, f"discord_list_failed:{status}"
@@ -1494,7 +1495,8 @@ async def _apply_discord_event_diff(
 
     for eid in created_ids:
         meeting = rules[eid].meeting if eid in rules else None
-        if meeting and meeting.original and not queued_by_id.get(eid, {}).get("notification"):
+        if (meeting and meeting.original and not meeting.reset_message
+                and not queued_by_id.get(eid, {}).get("notification")):
             # 移行時に元投稿が確認済みなら、指紋消失を新規登録とみなさない。
             return {"ok": False, "error": "meeting_snapshot_missing", "processed_changes": 0}
 
@@ -1548,7 +1550,18 @@ async def _apply_discord_event_diff(
             )
             if obsolete:
                 notification = None
-            if notification is None and not obsolete and event_id in created_ids and channel_id:
+            if rule.meeting and rule.meeting.reset_message:
+                # 別の通知先を指定しても旧回を再投稿しない。新しい宛先への投稿は次回から。
+                message_id = rule.meeting.reset_message
+                if MeetingDelivery.fingerprint([channel_id, message_id]) == rule.meeting.original:
+                    # 再登録後に作成通知を有効にした場合も、元投稿にだけ返信する。
+                    creation_notices.setdefault(event_id, {"channel_id": channel_id, "message_id": message_id})
+                else:
+                    channel_id = ""
+                if notification and (not channel_id or notification.get("kind") != "rescheduled"):
+                    notification = None
+                    obsolete = True
+            elif notification is None and not obsolete and event_id in created_ids and channel_id:
                 notification = {"channel_id": channel_id}
             if channel_id and (event_id in selected_google or event_id in notion_sources):
                 notification = _queue_schedule_notice(

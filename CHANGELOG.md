@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.3...v0.14.0) (2026-12-25)
+
+
+### Features
+
+* **meetings:** 旧定例会を設定待ちにして系列ごとに手動開始する ([54fb7ad](https://github.com/ichipiro/IE_Event_Bot/commit/54fb7ad4732f200a41c1a7b482dd0a5216346a43))
+* **meetings:** 旧定例会を設定待ちにして系列ごとに手動開始する ([14c0ec2](https://github.com/ichipiro/IE_Event_Bot/commit/14c0ec2a30e490689f20620851ed2463f0393927))
+
 ## [0.13.3](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.2...v0.13.3) (2026-12-22)
 
 

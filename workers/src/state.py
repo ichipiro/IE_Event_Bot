@@ -7,7 +7,7 @@ from inspect import isawaitable
 from uuid import uuid4
 
 from event_settings import (
-    EventOptions, SeriesRule, SettingsError, decode_rules, selected_binding, settings_enabled, settings_scope,
+    EventOptions, MeetingDelivery, SeriesRule, SettingsError, decode_rules, selected_binding, settings_enabled, settings_scope,
     validate_registry,
 )
 
@@ -225,27 +225,46 @@ class StateStore:
         result = await self._settings_rpc("get_event_settings")
         return decode_rules(result.get("rules"))
 
-    async def save_series_rule(self, series_id: str, revision: int, options: EventOptions) -> SeriesRule:
+    async def save_series_rule(
+        self, series_id: str, revision: int, options: EventOptions, *, setup_entry: dict | None = None,
+    ) -> SeriesRule:
         initial = {}
         registry = await self.get_json("sync:google_recurring")
-        mapping = await self.get_gcal_discord_map()
+        # 初期化後は空の対応表も保存済み。キーの欠落を未登録の根拠にしない。
+        mapping = await self.get_json("map:gcal_discord", {} if setup_entry is None else None)
+        if not isinstance(mapping, dict):
+            raise SettingsError("event_settings_registry_invalid")
         if registry is not None:
             if (registry.get("calendar_id") != str(getattr(self.env, "GOOGLE_CALENDAR_ID", "")).strip()
                     or series_id not in registry["series"]):
                 raise SettingsError("event_settings_registry_invalid")
             entry = registry["series"][series_id]
             binding = selected_binding(entry, mapping)
+            if (revision == 0 or setup_entry is not None) and binding["google_id"] and not binding["discord_id"]:
+                # 台帳とキューの片方だけが反映待ちでも、初回保存・設定待ち解除には進めない。
+                if entry.get("apply_pending"):
+                    raise SettingsError("event_settings_binding_pending")
+                queue = await self.get_json("sync:google_apply_queue", [] if setup_entry is None else None)
+                if not isinstance(queue, list):
+                    raise SettingsError("event_settings_registry_invalid")
+                for event in queue:
+                    if setup_entry is not None:
+                        if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"].strip():
+                            raise SettingsError("event_settings_registry_invalid")
+                        if event.get("recurringEventId") == series_id:
+                            raise SettingsError("event_settings_binding_pending")
+                    if isinstance(event, dict) and event.get("id") == binding["google_id"]:
+                        raise SettingsError("event_settings_binding_pending")
             if revision == 0:
-                if binding["google_id"] and not binding["discord_id"]:
-                    # 選出台帳とキューのどちらかで初回反映待ちなら、設定保存で反映を止めない。
-                    if entry.get("apply_pending"):
-                        raise SettingsError("event_settings_binding_pending")
-                    queue = await self.get_json("sync:google_apply_queue", [])
-                    if not isinstance(queue, list):
-                        raise SettingsError("event_settings_registry_invalid")
-                    if any(isinstance(event, dict) and event.get("id") == binding["google_id"] for event in queue):
-                        raise SettingsError("event_settings_binding_pending")
                 initial["binding"] = binding
+        if setup_entry is not None:
+            # 画面選択後に開催回が切り替わっていれば、古い確認ボタンでは開始しない。
+            if (not registry or registry["series"][series_id] != setup_entry or not setup_entry.get("selected_id")
+                    or setup_entry.get("apply_pending") or mapping.get(setup_entry["selected_id"])
+                    or setup_entry.get("projection", [])[:2] != [False, False] or not setup_entry.get("ical_uid")):
+                raise SettingsError("event_settings_conflict")
+            initial["setup_uid"] = MeetingDelivery.fingerprint(setup_entry["ical_uid"])
+            initial["setup_projection"] = setup_entry["projection"][2]
         result = await self._settings_rpc("save_event_settings", series_id=series_id, revision=revision,
                                           options=asdict(options), **initial)
         return SeriesRule.decode(result.get("rule", {}))

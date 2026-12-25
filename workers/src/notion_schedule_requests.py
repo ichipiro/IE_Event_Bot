@@ -80,6 +80,10 @@ async def _mapped_targets(env, state, calendar_id: str) -> dict[str, tuple[str, 
         rule.resolved_discord_id(discord_mapping)
         # 日時編集は差分の検査より先に走る。旧回が単発化されてもGoogleへ書き戻さない。
         excluded.update(gid for gid, _ in rule.retired if gid != rule.google_id)
+        if rule.setup_pending or (rule.meeting and not rule.discord_id and rule.meeting.reset_message):
+            # 初回再登録までは停止中の内部ページ編集をGoogleへ持ち込まない。
+            excluded.add(rule.google_id)
+            excluded.update(gid for gid, parent in selected.items() if parent == sid)
         if rule.meeting and selected.get(rule.google_id) != sid:
             excluded.add(rule.google_id)
     without_discord = {gid for gid, sid in selected.items() if sid in rules and not rules[sid].options.discord}

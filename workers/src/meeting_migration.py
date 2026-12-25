@@ -11,24 +11,28 @@ from functools import partial
 from workers import Response
 
 from discord_notion_sync import (
-    _discord_send_message, _notify_discord_event_created, _snapshot_schedule, _sync_discord_event_delete, _sync_discord_event_upsert,
+    _discord_api_request, _discord_send_message, _notify_discord_event_created, _snapshot_schedule,
+    _sync_discord_event_delete, _sync_discord_event_upsert,
     run_discord_notion_poll_sync,
 )
 from discord_retry_state import split_snapshot
-from event_settings import MeetingDelivery, SeriesRule, protect_meetings, settings_scope
+from event_settings import EventOptions, MeetingDelivery, SeriesRule, decode_rules, protect_meetings, settings_scope
 from google_apply_sync import _resolve_discord_event_id_for_google_event, _sync_to_discord
 from google_calendar_sync import run_google_delta_fetch
 from google_recurring import RECURRING_STATE_KEY
 from jobs import _run_reminder_events
 from meeting_migration_check import (
-    MigrationBlocked, _check_page, check_batch, check_discord, check_external_titles, check_notion, check_origin,
-    check_poll, check_projection, check_reverse_links, digest, inspect_legacy, queue_size, read_discord_event, verify_discord,
+    MigrationBlocked, _check_page, _check_window, check_batch, check_discord, check_discord_absence, check_external_titles,
+    check_notion, check_origin, check_poll, check_projection, check_reset_target, check_reverse_links, digest, inspect_legacy,
+    queue_size, read_discord_event, verify_discord,
 )
 from notion_schedule_store import schedule_baseline_key, schedule_notice_key
 from state import StateStore, _bool_env, _json_text
 
 
-CONTROL = {f"/admin/meeting-migration/{op}": op for op in ("status", "check", "resume", "recover", "complete")}
+CONTROL = {f"/admin/meeting-migration/{op}": op for op in (
+    "status", "check", "resume", "recover", "complete", "check-reset", "reset",
+)}
 FULL_SYNC = ("/sync/all", "/gcal/sync")
 WRITERS = (
     *FULL_SYNC, "/sync/discord-notion", "/admin/google-token", "/admin/gcal/watch/ensure",
@@ -42,6 +46,7 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _NEXT_PHASE = {
     "arm": "ready", "begin": "busy", "prepare": "saving", "finish": "running",
     "retry": "ready", "recover": "running", "complete": "closed",
+    "reset": "resetting", "finish_reset": "closed",
 }
 
 
@@ -114,8 +119,10 @@ def _permitted(marker: dict, payload: dict) -> bool:
     phase, action = marker["phase"], payload["transition"]
     same = marker.get("digest") == payload["digest"]
     owner = marker.get("owner") == payload["owner"]
-    if action == "arm":
+    if action in ("arm", "reset"):
         return phase == "hold"
+    if action == "finish_reset":
+        return phase == "resetting" and owner and same
     if action == "begin":
         return phase in ("ready", "running") and same and payload.get("initial") is (phase == "ready")
     if action == "prepare":
@@ -127,6 +134,20 @@ def _permitted(marker: dict, payload: dict) -> bool:
     if action == "recover":
         return phase == "saving" and same
     return action == "complete" and phase == "running" and same
+
+
+def _reset_rules(previous: dict[str, SeriesRule], waiting: dict[str, SeriesRule]) -> dict[str, SeriesRule]:
+    # 既存の設定を初期化で上書きしない。通常系列は確認済みのDiscord停止だけを引き継ぐ。
+    if (not waiting or previous.keys() & waiting.keys() or any(
+            not rule.setup_pending or rule.options != EventOptions(public=False, discord=False, creation=False, reminder=False)
+            for rule in waiting.values())):
+        raise MigrationBlocked("meeting_settings_mismatch")
+    result = dict(waiting)
+    for sid, rule in previous.items():
+        if rule.options.discord or not rule.discord_id:
+            raise MigrationBlocked("meeting_settings_mismatch")
+        result[sid] = rule.bind(rule.google_id, "", rule.all_day, migrating=True)
+    return result
 
 
 async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, int]:
@@ -158,6 +179,17 @@ async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, in
     if action == "prepare":
         marker.update({name: payload[name] for name in ("previous", "partial", "cursor")})
     _validate_marker(marker, config)
+    if action == "reset":
+        settings_key = f"event-settings:{settings_scope(env)}"
+        old = await storage.get(settings_key)
+        rules = {} if _absent(old) else decode_rules(json.loads(old))
+        if rules != decode_rules(payload["previous_rules"]):
+            return {"ok": False}, 409
+        updated = _reset_rules(rules, decode_rules(payload["waiting"]))
+        # 中断時に以前の承認でDELETEを繰り返さない。設定・着手記録の両方が確定するまで送信しない。
+        await storage.put(key, json.dumps(marker))
+        await storage.put(settings_key, _json_text({sid: asdict(rule) for sid, rule in updated.items()}))
+        return {"ok": True, **marker}, 200
     if action == "complete":
         await protect_meetings(storage, settings_scope(env), payload["meetings"])
     if action == "recover" or (action == "finish" and payload.get("full") is True):
@@ -170,6 +202,9 @@ async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, in
 async def _transition(state, transition: str, **fields) -> dict:
     config = _config(state.env)
     extra = {"meetings": await state.delivery_records()} if transition == "complete" else {}
+    if transition == "reset":
+        extra = {"previous_rules": {sid: asdict(rule) for sid, rule in (await state.get_series_rules()).items()},
+                 "waiting": {sid: asdict(rule) for sid, rule in state.waiting.items()}}
     response = await state._settings_rpc("meeting_migration", config=config, transition=transition, **fields, **extra)
     if transition == "read":
         if response != {"ok": True, "phase": "hold"}:
@@ -211,9 +246,12 @@ class MigrationState(StateStore):
         self._rules: dict[str, SeriesRule] = {}
         self._owner = owner
         self._approved = ""
+        self._last_sync = 0.0
+        self._first_reminder: float | None = None
         self._reselected: dict | None = None
         self._ended: dict[str, tuple[str, str]] = {}
         self.initial = False
+        self.waiting: dict[str, SeriesRule] = {}
 
     async def load(self) -> None:
         for key in _KEYS:
@@ -229,15 +267,16 @@ class MigrationState(StateStore):
             elif not isinstance(json.loads(text), list if key.endswith("_queue") else dict):
                 raise MigrationBlocked("meeting_state_invalid")
             self._values[key] = text
-        await self._load_pages()
         self._rules = await super().get_series_rules()
+        await self._load_pages()
 
     async def _load_pages(self) -> None:
-        # 現在のDiscord予定に対応する基準日時・通知印も、点検時と同期時で別の値を読まない。
+        # Discord停止中の選出回も含め、基準日時・通知印を点検と同期で同じ値に固定する。
         snapshot = await self.get_discord_snapshot()
         mapping = await self.get_gcal_discord_map()
         internal = (await self.get_gcal_notion_map())["internal"]
-        pages = {page for gid, page in internal.items() if mapping.get(gid) in snapshot}
+        stopped = {rule.google_id for rule in self._rules.values() if not rule.options.discord}
+        pages = {page for gid, page in internal.items() if mapping.get(gid) in snapshot or gid in stopped}
         keys = {key for page in pages for key in (schedule_baseline_key(page), schedule_notice_key(page))}
         for key in self._values.keys() - keys - set(_KEYS):
             del self._values[key]
@@ -262,6 +301,10 @@ class MigrationState(StateStore):
         series = registry["series"]
         records = {}
         for sid, rule in self._rules.items():
+            if not rule.options.discord:
+                # 送信保護は付けず、完了時のDO内で設定・紐付けの一致だけは再確認する。
+                records[sid] = {"rule": asdict(rule), "delivery": None}
+                continue
             did = rule.discord_id
             key = f"google:{settings_scope(self.env)}:{rule.google_id}"
             delivery = MeetingDelivery(
@@ -283,7 +326,7 @@ class MigrationState(StateStore):
     ) -> None:
         await self._check_owner()
         await super().bind_series_event(series_id, rule, event, discord_id, registration=registration)
-        # 移行中に許可した設定はすべて登録ON。次回選出による紐付け変更だけを追跡する。
+        # DOと同じ規則で、次回選出や取り下げ後の紐付けを追跡する。
         self._rules[series_id] = rule.bind(event["id"], discord_id, bool(event["start"].get("date")), migrating=True)
 
     async def _kv_text(self, key: str) -> str | None:
@@ -311,22 +354,71 @@ class MigrationState(StateStore):
         if self._written.intersection(("map:gcal_notion", "map:gcal_discord", "discord:snapshot")):
             await self._load_pages()
 
-    async def inspect(self, *, projected: bool = False) -> dict:
+    async def inspect(self, *, projected: bool = False, reset: bool = False) -> dict:
         last = await self.get_sync_last_epoch()
         if not 0 < last <= time.time() or (not projected and last > int(self.env.MEETING_MIGRATION_START)):
             raise MigrationBlocked("meeting_legacy_sync_active")
-        result, self._ended = await inspect_legacy(self, projected=projected)
+        waiting = self.waiting if reset else None
+        result, self._ended, self._first_reminder = await inspect_legacy(self, projected=projected, waiting=waiting)
         if not self.initial:
             # Webhook が空でも未取得の変更はあり得る。終了時にも初回と同じ条件で点検する。
             delta = await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True)
-            await check_batch(self, delta, self._ended)
+            await check_batch(self, delta, self._ended, waiting=waiting)
             if not projected:
                 self._reselected = delta["recurring_state"]
         await self.verify()
         if await self.get_sync_last_epoch() != last:
             raise MigrationBlocked("meeting_state_changed")
         self._approved = digest([self.checkpoint(), last, self._ended])
+        if reset:
+            self._last_sync = last
+            self._approved = digest([self._approved, self._reselected, {sid: asdict(rule) for sid, rule in self.waiting.items()}])
+            result.update(waiting=len(self.waiting), deletions=result["private"])
         return result
+
+    def _check_reset_window(self) -> None:
+        # ロックが有効でも、照会中に停止上限や他の予定の通知窓に達し得る。
+        if not self._reselected or self._first_reminder is None:
+            raise MigrationBlocked("meeting_state_missing")
+        _check_window(self.env, self._first_reminder, projected=False)
+
+    async def _verify_reset(self, marker: dict) -> None:
+        # 外部照会の待ち時間にも状態が変わり得る。別DOのWebhookも各削除と完了の直前に調べる。
+        await self.verify()
+        if await self.get_sync_last_epoch() != self._last_sync or await _transition(self, "read") != marker:
+            raise MigrationBlocked("meeting_state_changed")
+        if await queue_size(self):
+            raise MigrationBlocked("meeting_webhook_changed")
+        await self._check_owner()
+        self._check_reset_window()
+
+    async def reset_meetings(self) -> None:
+        updated = _reset_rules(self._rules, self.waiting)
+        mapping = await self.get_gcal_discord_map()
+        saved = await self.get_discord_snapshot()
+        snapshot, _ = split_snapshot(saved)
+        self._check_reset_window()
+        marker = await _transition(self, "reset", owner=self._owner, digest=self._approved)
+        self._rules = updated
+        for rule in self.waiting.values():
+            did = rule.withdrawn_id
+            if not did:
+                continue
+            current = await read_discord_event(self.env, did)
+            await self._verify_reset(marker)
+            check_reset_target(self.env, current, snapshot[did])
+            _, status = await _discord_api_request(self.env, "DELETE", f"/guilds/{self.env.DISCORD_GUILD_ID}/scheduled-events/{did}")
+            if status != 204:
+                raise MigrationBlocked("meeting_delete_unconfirmed")
+            await check_discord_absence(self.env, did)
+            del mapping[rule.google_id], snapshot[did], saved[did]
+        await check_discord(self.env, snapshot)
+        await self._verify_reset(marker)
+        await self.set_gcal_discord_map(mapping)
+        await self.set_discord_snapshot(saved)
+        await self.put_json_if_changed(RECURRING_STATE_KEY, self._reselected)
+        await self._verify_reset(marker)
+        await _transition(self, "finish_reset", owner=self._owner, digest=self._approved)
 
     async def start_writes(self) -> None:
         await _transition(self, "begin", digest=self._approved, owner=self._owner, initial=self.initial)
@@ -364,10 +456,15 @@ class MigrationState(StateStore):
         snapshot, _ = split_snapshot(await self.get_discord_snapshot())
         for event in events:
             sid, gid = event["recurringEventId"], event["id"]
-            await check_notion(self, notion, gid, mapping[gid], registry["series"][sid]["schedule"],
-                               private=sid in self._rules, direct=True)
-            # 同じ内容のPATCHでも、取得直後に行われたDiscordの手編集を上書きし得る。
             did = mapping[gid]
+            rule = self._rules.get(sid, SeriesRule())
+            await check_notion(self, notion, gid, did, registry["series"][sid]["schedule"],
+                               private=not rule.options.public, direct=True,
+                               title=event["summary"] if not rule.options.discord else "")
+            if not rule.options.discord:
+                await check_discord_absence(self.env, did)
+                continue
+            # 同じ内容のPATCHでも、取得直後に行われたDiscordの手編集を上書きし得る。
             verify_discord(self.env, [await read_discord_event(self.env, did)], {did: snapshot[did]})
         await check_external_titles(self.env)
         await check_discord(self.env, snapshot)
@@ -395,7 +492,10 @@ class MigrationState(StateStore):
             check_origin(event, previous, self._rules)
 
     def verify_page(self, page: dict | None, database: str, mapping: dict, gid: str, did: str) -> None:
-        # 移行中は検索結果だけで既存ページを別のGoogle予定に割り当てない。
+        # 停止後の通常同期でメッセージIDがGoogle IDに切り替わった回に限る。
+        if not did and any(not rule.options.discord and rule.google_id == gid and rule.withdrawn_id
+                           for rule in self._rules.values()):
+            did = gid
         _check_page(self.env, page, database, mapping, gid, did)
 
     async def sync_discord(self, env, event: dict, page, external, mapping: dict) -> str | None:
@@ -498,7 +598,7 @@ def _response(payload: dict, status: int) -> Response:
 
 async def _inspect_stage(state: MigrationState, record: dict) -> tuple[str, dict]:
     phase = record["phase"]
-    if phase in ("ready", "closed") or (phase == "busy" and not record["initial"]):
+    if phase in ("ready", "closed", "resetting") or (phase == "busy" and not record["initial"]):
         # 通常運転中の失敗は投稿済みか判別できない。移行用の復旧では再実行しない。
         raise MigrationBlocked("meeting_transition_blocked")
     await state.load()
@@ -522,17 +622,27 @@ async def _inspect_stage(state: MigrationState, record: dict) -> tuple[str, dict
 async def _control_locked(app, operation: str, approved: str, owner: str) -> Response:
     state = MigrationState(app.env, owner, app._require_sync_owner)
     record = await _transition(state, "read")
-    transition, result = await _inspect_stage(state, record)
-    required = {"arm": "resume", "retry": "recover", "recover": "recover", "complete": "complete"}[transition]
+    if operation in ("check-reset", "reset"):
+        if record["phase"] != "hold" or not _absent(getattr(app.env, "MEETING_MIGRATION_ENDED", None)):
+            raise MigrationBlocked("meeting_transition_blocked")
+        await state.load()
+        transition = required = "reset"
+        result = await state.inspect(reset=True)
+    else:
+        transition, result = await _inspect_stage(state, record)
+        required = {"arm": "resume", "retry": "recover", "recover": "recover", "complete": "complete"}[transition]
     count = await queue_size(state)
-    if transition == "complete" and count:
+    if transition in ("complete", "reset") and count:
         raise MigrationBlocked("meeting_webhook_pending")
     # 操作とDOの実行世代も含め、別の中断や終了に前の承認を流用させない。
     fingerprint = digest([record, transition, state._approved, count])
     await app._require_sync_owner(owner)
-    if operation == "check":
+    if operation in ("check", "check-reset"):
+        if transition == "reset":
+            state._check_reset_window()
+        target = "closed" if transition == "reset" else _NEXT_PHASE[transition]
         return _response({"ok": True, **result, "phase": record["phase"], "webhooks": count,
-                          "action": required, "target": _NEXT_PHASE[transition], "digest": fingerprint}, 200)
+                          "action": required, "target": target, "digest": fingerprint}, 200)
     if operation != required or approved != fingerprint:
         raise MigrationBlocked("meeting_digest_changed")
     if transition == "recover":
@@ -542,6 +652,9 @@ async def _control_locked(app, operation: str, approved: str, owner: str) -> Res
     # キューはglobalとは別のDO。照合中にも受け付けているので、遷移直前にも件数を確認する。
     if await queue_size(state) != count:
         raise MigrationBlocked("meeting_webhook_changed")
+    if transition == "reset":
+        await state.reset_meetings()
+        return _response({"ok": True, "phase": "closed", **result}, 200)
     proof = state._approved if transition in ("arm", "retry") else state.checkpoint()
     await _transition(state, transition, owner=owner, digest=proof)
     return _response({"ok": True, "phase": _NEXT_PHASE[transition]}, 200)
@@ -564,7 +677,7 @@ async def control(app, request, path: str, method: str) -> Response:
         except Exception:
             return _response({"ok": False, "error": "meeting_status_unavailable"}, 503)
     approved = str(request.headers.get("X-Migration-Digest") or "")
-    if operation != "check" and not _HASH.fullmatch(approved):
+    if operation not in ("check", "check-reset") and not _HASH.fullmatch(approved):
         return _response({"ok": False, "error": "meeting_digest_required"}, 400)
     lock = await app._acquire_sync_lock(source="meeting-migration")
     owner = lock.get("owner")

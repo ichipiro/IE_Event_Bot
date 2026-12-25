@@ -87,7 +87,11 @@ Activity の `/` は起動情報が揃っているときに Discord との接続
 - Discord Bot は必要な Guild、チャンネル、Scheduled Event 操作に限定する。
 - API エラーを記録するときも、Authorization ヘッダーやレスポンス中の機密値を残さない。
 
-GoogleサービスアカウントのJWT署名は、Workerで利用可能なWebCryptoのRS256を優先する。PKCS8鍵を非extractable・署名専用としてメモリ上へ取り込み、JWTのclaimsは従来と同じ生成値を使う。未対応環境・鍵・署名失敗時は既存のgoogle-auth経路へ戻り、鍵の永続cacheは追加しない。
+通常同期の Google サービスアカウントの JWT 署名は Web Crypto の RS256 を優先する。PKCS#8 鍵は取り出し不可・署名専用としてメモリに読み込み、永続化しない。未対応の環境・鍵や署名失敗時は既存の google-auth 経路へ戻る。
+
+[旧定例会の移行点検](BACKEND.md#移行点検用の-google-認可)では Web Crypto 以外の署名に切り替えない。`calendar.events.readonly` だけではカレンダーを限定できないため、Worker でも設定したカレンダーの `events.list`・`events.get`・`events.instances` の GET のみ許可する。OAuth 交換と Calendar 照会はリダイレクトを追わない。
+
+点検用 JWT の有効期間は600秒。アクセストークンはリクエスト内のメモリだけで扱い、署名準備の開始から600秒と Google が返す `expires_in` の短い方を利用上限とする。**Google 側でアクセストークンが600秒後に失効する保証ではない。** トークンや交換時のエラー本文は KV・DO・管理応答・ログに残さない。
 
 ## E2E MCP 境界
 

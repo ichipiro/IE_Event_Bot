@@ -6,6 +6,7 @@ import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -88,6 +89,22 @@ class MigrationScenario(ScheduleScenario):
         env.DISCORD_GUILD_ID = "100"
         env.DISCORD_APPLICATION_ID = "800"
         env.GOOGLE_API_BEARER_TOKEN = "test-google"
+        # 通常同期の認証代替とは分け、点検用JWTの組み立てと交換要求は本体を通す。
+        env.GOOGLE_SERVICE_ACCOUNT_JSON = json.dumps({
+            "type": "service_account", "client_email": "bot@example.test", "private_key": "placeholder",
+        })
+        self.oauth = AsyncMock(return_value=recurring.response({
+            "access_token": "test-inspection", "token_type": "Bearer", "expires_in": 3600,
+        }))
+        monkeypatch.setattr(google_auth, "_sign_webcrypto", AsyncMock(return_value=b"test-signature"))
+
+        async def inspect(url, **options):
+            if url == "https://oauth2.googleapis.com/token":
+                return await self.oauth(url, **options)
+            return await self.inspection_fetch(url, options)
+
+        self.inspection_fetch = self.fetch
+        monkeypatch.setattr(google_auth, "_runtime_fetch", inspect)
         env.EVENT_CREATE_CHANNEL_ID = env.REGULAR_MEETING_CHANNEL_ID = _PRIVATE
         env.REMINDER_CHANNEL_ID = "302"
         env.REMINDER_ROLE_ID = env.EVENT_CREATE_ROLE_ID = "401"
@@ -478,19 +495,13 @@ def test_resume_rejects_changes_since_check(scenario, problem):
         assert json.loads(s.global_storage.data["lock"])["owner"] == "other"
 
 
-def test_check_does_not_write_token_cache_or_accept_unverified_reads(scenario, monkeypatch):
+def test_check_does_not_write_token_cache_or_accept_unverified_reads(scenario):
     s = scenario
     s.configure()
     env = s.worker.env
     del env.GOOGLE_API_BEARER_TOKEN
-
-    async def account(_env, state):
-        await google_auth._save_cached_token(state, "test-google", time.time() + 600)
-        return "test-google"
-
-    monkeypatch.setattr(google_auth, "_fetch_token_from_service_account", account)
     digest = s.check()
-    assert not env.STATE_KV.put_calls
+    assert s.oauth.await_count == 1 and not env.STATE_KV.put_calls
     assert s.resume("0" * 64).status == 409
     change(s, public=False)  # 設定内容が同じでも版が変わっていれば、再点検が必要。
     assert s.resume(digest).status == 409
@@ -523,9 +534,9 @@ def test_failed_check_hides_private_details_and_never_resumes(scenario, monkeypa
 
     import discord_notion_sync
     import google_apply_sync
-    import google_schedule_update
 
-    for module in (discord_notion_sync, google_apply_sync, google_schedule_update):
+    monkeypatch.setattr(s, "inspection_fetch", fail)
+    for module in (discord_notion_sync, google_apply_sync):
         monkeypatch.setattr(module, "fetch", fail)
     result = s.resume(digest)
     assert result.status in (409, 503) and "sentinel" not in asyncio.run(result.text())
@@ -982,8 +993,6 @@ def test_wrong_public_reply_target_is_not_accepted(monkeypatch):
 
 @pytest.mark.parametrize("status,body", [(204, {}), (200, {}), (200, {"items": [], "nextPageToken": False}), (400, {})])
 def test_unverified_first_page_cannot_advance_cursor_or_cache_auth(scenario, monkeypatch, status, body):
-    import google_calendar_sync
-
     s = scenario
     s.configure()
     assert s.resume(s.check()).status == 200
@@ -994,15 +1003,11 @@ def test_unverified_first_page_cannot_advance_cursor_or_cache_auth(scenario, mon
             return recurring.response(body, status)
         return google_api(method, path, query, payload)
 
-    async def refresh(_env, state):
-        await google_auth._save_cached_token(state, "test-google", time.time() + 600)
-        return "test-google"
-
-    monkeypatch.setattr(google_calendar_sync, "get_google_access_token", refresh)
+    s.oauth.reset_mock()
     monkeypatch.setattr(s, "google_api", fail)
     before = _observed(s)
     assert s.manual()[0] == 503 and s.phase() == "ready"
-    assert not s.worker.env.STATE_KV.put_calls and _observed(s) == before
+    assert s.oauth.await_count == 1 and not s.worker.env.STATE_KV.put_calls and _observed(s) == before
 
 
 @pytest.mark.parametrize("problem", [

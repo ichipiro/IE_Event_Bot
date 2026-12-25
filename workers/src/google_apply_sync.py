@@ -944,7 +944,7 @@ async def apply_google_events(
         batch = [*queued_events, *(confirmed_events or {}).values(), *(events or [])]
         if recurring_entries is not None:
             check_ended_changes(recurring_entries, batch, queued=True)
-        check_meeting_changes(rules, batch)
+        check_meeting_changes(rules, batch, series=recurring_entries)
         protected = {did for rule in rules.values() if rule.meeting
                      for did in (rule.discord_id, rule.withdrawn_id, *(old for _, old in rule.retired)) if did}
         if protected and any(_google_origin_discord_event_id(event) in protected for event in batch):
@@ -1015,6 +1015,10 @@ async def apply_google_events(
     # 取得の重複だけを除外する。キュー、日時確定、台帳による選出は再試行・再投影が必要。
     merged_queue = []
     for event_id, event in pending.items():
+        # 設定待ちでは選出台帳だけを進める。旧キューや取消もNotion・Discordに反映しない。
+        rule = rules.get(event.get("recurringEventId"))
+        if rule and rule.setup_pending:
+            continue
         previous = applied.get(event_id)
         if (previous is not None and event_id not in queued_ids and event_id not in confirmed_ids
                 and not (recurring_selection is not None and event.get("recurringEventId"))
@@ -1139,6 +1143,11 @@ async def apply_google_events(
                 verified_id = _verified_discord_id(env, google_event_id, rule, gcal_discord_map, page, external_page)
             if rule.meeting and not cancelled and (origin_discord_event_id or (not same_occurrence and verified_id)):
                 raise RuntimeError("discord_binding_unverified")
+            if verify_page and not rule.options.discord and verified_id:
+                # 移行時のOFFは削除済みと照合した回だけ。変更・取消でも旧IDにDELETEを送らない。
+                if not same_occurrence or verified_id != rule.discord_id:
+                    raise RuntimeError("discord_binding_unverified")
+                verified_id = ""
 
             # キャンセル済みイベントの処理
             if cancelled:
@@ -1203,7 +1212,8 @@ async def apply_google_events(
             # 既存ページがある場合は更新
             if page:
                 internal_date = date_prop
-                if tracked_schedule is not None and await _can_skip_internal_date(
+                restoring = rule.meeting and rule.meeting.reset_message and not rule.discord_id
+                if not restoring and tracked_schedule is not None and await _can_skip_internal_date(
                     env, state, page, google_event_id, tracked_schedule,
                 ):
                     internal_date = None

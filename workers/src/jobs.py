@@ -10,7 +10,7 @@ from workers import fetch as _runtime_fetch
 from discord_calendar_data import CALENDAR_TIMEZONE
 from discord_retry_state import split_snapshot
 from event_notifications import reminder_channel
-from event_settings import SeriesRule, SettingsError, discord_series, settings_enabled, settings_scope
+from event_settings import SeriesRule, SettingsError, discord_series, pending_meeting_ids, settings_enabled, settings_scope
 from state import JobStateWriteError
 
 
@@ -520,6 +520,10 @@ async def _run_reminder_events(
         cache_key = f"google:{settings_scope(env)}:{selected[event_id]}" if event_id in selected else event_id
         if cache_key in cache or event_id in cache:
             continue
+        if (rule.meeting and rule.meeting.reminder_started
+                and any(gid == rule.google_id and old_id in cache for gid, old_id in rule.retired)):
+            # 再登録前に同じ回を送信済み。DOの着手印だけでは送信成功と判断しない。
+            continue
         if rule.meeting and rule.meeting.original and event_id not in observed:
             had_error = True
             failed_event_ids.append(event_id)
@@ -680,6 +684,13 @@ async def _run_auto_clean_pages(
             detail = {"ok": True, "skipped": True, "reason": "interval_guard"}
             return detail if return_detail else True
 
+    pending_pages: set[str] = set()
+    try:
+        pending, _ = await pending_meeting_ids(env, state, internal_pages=pending_pages)
+    except SettingsError as exc:
+        return {"ok": False, "error": str(exc)} if return_detail else False
+    google_prop = _env_text(env, "NOTION_PROP_GOOGLE_EVENT_ID", "GoogleイベントID")
+    message_prop = _env_text(env, "NOTION_PROP_MESSAGE_ID", "メッセージID")
     if pages is None:
         internal_db = _env_text(env, "NOTION_EVENT_INTERNAL_ID", "")
         pages = (
@@ -696,6 +707,9 @@ async def _run_auto_clean_pages(
     archiver = archive_page or (cast(Callable[..., Awaitable[bool]], injected_archiver) if callable(injected_archiver) else _notion_archive_page)
     for page in pages:
         scanned += 1
+        if pending and (str(page.get("id") or "").replace("-", "").lower() in pending_pages
+                        or _extract_rich_text(page, google_prop) in pending or _extract_rich_text(page, message_prop) in pending):
+            continue
         if not _archive_internal_due(_extract_date(page, date_prop), now_utc):
             continue
         ok = await archiver(env, str((page or {}).get("id") or ""))

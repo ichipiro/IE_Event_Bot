@@ -14,14 +14,13 @@ from discord_notion_sync import (
 )
 from discord_retry_state import split_snapshot
 from event_settings import EventOptions, MeetingDelivery, SeriesRule, selected_binding, settings_scope
-from google_auth import get_google_access_token
+from google_auth import GoogleInspection, request_google_inspection
 from google_calendar_sync import ended_series_evidence
 from google_event_content import google_content_hash
 from google_recurring import RECURRING_STATE_KEY, check_ended_changes, prepare_recurring_state
 from google_schedule_update import google_schedule, read_google_schedule_event, requested_schedule
 from google_webhook_queue import MAX_PENDING, queue_name
 from notion_schedule_store import read_schedule_baseline, schedule_confirmed_date, schedule_notice_key
-from state import StateStore
 
 
 # 旧処理の終了・KV伝播を待つ下限。時間の経過だけを完了証明には使わない。
@@ -481,7 +480,7 @@ def check_reset_target(env, event: dict, fingerprint: str) -> None:
 
 async def inspect_legacy(
     state, *, projected: bool = False, waiting: dict[str, SeriesRule] | None = None,
-) -> tuple[dict, dict[str, tuple[str, str]], float]:
+) -> tuple[dict, dict[str, tuple[str, str]], float, GoogleInspection]:
     env = state.env
     registry = await state.get_json(RECURRING_STATE_KEY)
     calendar = env.GOOGLE_CALENDAR_ID
@@ -559,14 +558,13 @@ async def inspect_legacy(
         raise MigrationBlocked("meeting_unclassified_series")
     await check_external_titles(env)
     live = await check_discord(env, snapshot)
-    # 診断で取得した短期トークンをKVへ保存しない。
-    token = await get_google_access_token(env, StateStore(None))
-    if not token:
+    inspection = await request_google_inspection(env)
+    if inspection is None:
         raise MigrationBlocked("meeting_google_unavailable")
     ended = {}
     for sid in candidates:
         entry = series[sid]
-        proof, title, occurrences = await ended_series_evidence(calendar, token, sid, entry["ical_uid"])
+        proof, title, occurrences = await ended_series_evidence(calendar, inspection, sid, entry["ical_uid"])
         if ((projected and entry["ended_proof"] != proof)
                 or any(mapping.get(gid) in live or gid in selected.values() for gid in occurrences | {sid})):
             raise MigrationBlocked("meeting_end_changed")
@@ -575,7 +573,7 @@ async def inspect_legacy(
         if sid in ended or (waiting is not None and not entry["selected_id"]):
             continue
         gid = entry["selected_id"]
-        event = await read_google_schedule_event(env, token, gid, sid)
+        event = await read_google_schedule_event(env, inspection.token, gid, sid, fetch_impl=inspection.fetch)
         verify_google(event, sid, entry)
         if not event or (not projected and ("定例会" in event["summary"]) != (sid in private)):
             raise MigrationBlocked("meeting_google_mismatch")
@@ -597,4 +595,4 @@ async def inspect_legacy(
     first_reminder = _first_reminder_window(env, list(live.values()), cache, selected)
     _check_window(env, first_reminder, projected=projected)
     counts = {"selected": len(selected), "private": len(private), "ended": len(ended), "discord_off": len(stopped)}
-    return counts, ended, first_reminder
+    return counts, ended, first_reminder, inspection

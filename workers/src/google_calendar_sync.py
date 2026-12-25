@@ -6,12 +6,11 @@ from typing import Any
 from workers import fetch as _runtime_fetch
 
 from event_settings import SettingsError, settings_enabled
-from google_auth import get_google_access_token
+from google_auth import GoogleInspection, get_google_access_token
 from google_recurring import (
     RECURRING_STATE_KEY, RecurringError, prepare_recurring_state, select_recurring_events,
 )
 from google_recurring_end import read_series_end
-from state import StateStore
 
 
 DELTA_OVERLAP = timedelta(minutes=2)
@@ -68,10 +67,10 @@ def _to_rfc3339_z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-async def ended_series_evidence(calendar: str, token: str, sid: str, uid: str) -> tuple[str, str, set[str]]:
+async def ended_series_evidence(calendar: str, inspection: GoogleInspection, sid: str, uid: str) -> tuple[str, str, set[str]]:
     """移行の点検専用。取得・形式の異常を空の開催回一覧として扱わない。"""
     try:
-        return await read_series_end(calendar, token, sid, uid, now=datetime.now(timezone.utc), fetch_impl=fetch)
+        return await read_series_end(calendar, inspection.token, sid, uid, now=datetime.now(timezone.utc), fetch_impl=inspection.fetch)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         raise RecurringError("google_recurring_end_unconfirmed") from None
 
@@ -152,7 +151,7 @@ async def _google_events_list(
 
 async def run_google_delta_fetch(
     env, state, *, commit_cursor: bool = True, fetch_impl=None, event_selector=None,
-    now_utc: datetime | None = None, strict_delta: bool = False,
+    now_utc: datetime | None = None, strict_delta: bool = False, inspection: GoogleInspection | None = None,
 ):
     """
     Googleカレンダーの差分イベントを取る
@@ -161,10 +160,15 @@ async def run_google_delta_fetch(
     """
     # 認証情報と対象カレンダーを先に検証し、失敗理由を明示的に返す。
     calendar_id = _env_text(env, "GOOGLE_CALENDAR_ID", "")
-    # 移行の点検と初回引き継ぎでは認証キャッシュも更新しない。
-    bearer_token = await get_google_access_token(env, StateStore(None) if strict_delta else state)
     if not calendar_id:
         return {"ok": False, "error": "missing_google_calendar_id", "events": 0}
+    if strict_delta or inspection is not None:
+        # 移行の差分は現物確認と同じ認可でのみ取得し、ここでは保存しない。
+        if not strict_delta or inspection is None or commit_cursor or fetch_impl is not None:
+            return {"ok": False, "error": "google_inspection_required", "events": 0}
+        bearer_token, fetch_impl = inspection.token, inspection.fetch
+    else:
+        bearer_token = await get_google_access_token(env, state)
     if not bearer_token:
         return {"ok": False, "error": "missing_google_access_token", "events": 0}
 

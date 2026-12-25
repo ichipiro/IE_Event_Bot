@@ -1,7 +1,10 @@
 import importlib
 import json
+import re
 import time
 import base64
+from dataclasses import dataclass
+from urllib.parse import quote
 from uuid import uuid4
 from typing import Any, Literal
 
@@ -23,7 +26,7 @@ async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
 """
 Google API アクセストークン解決モジュール。
 
-解決優先順:
+通常同期の解決優先順（旧定例会の点検は専用の読み取り認可のみ）:
 1) 直接 env (`GOOGLE_API_BEARER_TOKEN`)
 2) KV キャッシュ (`google:access_token`)
 3) 外部トークンブローカー
@@ -34,6 +37,9 @@ _last_service_account_error = None
 _last_assertion_error = None
 _last_sign_error = None
 
+_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_INSPECTION_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
+_INSPECTION_SECONDS = 600
 _GOOGLE_CALENDAR_SCOPES = " ".join(
     (
         "https://www.googleapis.com/auth/calendar.events",
@@ -372,9 +378,9 @@ async def _build_service_account_assertion(sa_info: dict, scope: str):
     payload = {
         "iss": client_email,
         "scope": scope,
-        "aud": "https://oauth2.googleapis.com/token",
+        "aud": _TOKEN_URL,
         "iat": now,
-        "exp": now + 3600,
+        "exp": now + (_INSPECTION_SECONDS if scope == _INSPECTION_SCOPE else 3600),
         "jti": str(uuid4()),
     }
     header_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
@@ -386,6 +392,9 @@ async def _build_service_account_assertion(sa_info: dict, scope: str):
         token = f"{header_b64}.{payload_b64}.{_b64url(native_signature)}"
         print(json.dumps({"event": "google_auth_signer", "backend": "webcrypto"}))
         return token
+    if scope == _INSPECTION_SCOPE:
+        # 移行点検では署名をやり直さず、Python署名のエラー詳細も保存しない。
+        return None
     # google-auth が使える場合は RSA signer 実装に委譲する
     try:
         gcrypt: Any = importlib.import_module("google.auth.crypt")
@@ -424,6 +433,70 @@ async def _build_service_account_assertion(sa_info: dict, scope: str):
     return token
 
 
+def _token_request(assertion: str) -> dict:
+    return {
+        "method": "POST",
+        "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+        "body": ("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"
+                 f"&assertion={assertion}"),
+    }
+
+
+@dataclass(frozen=True, repr=False)
+class GoogleInspection:
+    """移行の1リクエスト内だけで、現物確認と全ページの再選出に使う。"""
+
+    token: str
+    expires_at: float
+    events_url: str
+
+    def require_valid(self) -> None:
+        if time.time() >= self.expires_at:
+            raise RuntimeError("google_inspection_expired")
+
+    async def fetch(self, url: str, options: dict) -> Any:
+        self.require_valid()
+        # スコープだけでは対象カレンダーを限定できない。events.list/get/instances のみ通す。
+        path = url.partition("?")[0]
+        if (options["method"] != "GET" or options["headers"].get("Authorization") != f"Bearer {self.token}"
+                or not re.fullmatch(re.escape(self.events_url) + r"(?:/[A-Za-z0-9_-]+(?:/instances)?)?", path)):
+            raise RuntimeError("google_inspection_request_invalid")
+        response = await _runtime_fetch(url, method="GET", headers=options["headers"], redirect="manual")
+        self.require_valid()
+        return response
+
+
+async def request_google_inspection(env) -> GoogleInspection | None:
+    """通常のBearer・KV・ブローカーや診断用のエラー保存を経由しない。"""
+    calendar = _env_text(env, "GOOGLE_CALENDAR_ID")
+    info = _load_service_account_info_from_env(env)
+    if (calendar in ("", ".", "..") or not isinstance(info, dict) or info.get("type") != "service_account"
+            or not all(isinstance(info.get(key), str) and info[key].strip() for key in ("client_email", "private_key"))):
+        return None
+    started = time.time()
+    assertion = await _build_service_account_assertion(info, _INSPECTION_SCOPE)
+    if not assertion or time.time() >= started + _INSPECTION_SECONDS:
+        return None
+    # 応答喪失やリダイレクトでJWTを再送しない。エラー本文も保持しない。
+    response = await _runtime_fetch(_TOKEN_URL, **_token_request(assertion), redirect="manual")
+    if int(response.status) != 200:
+        return None
+    data = json.loads(await response.text())
+    if not isinstance(data, dict) or "error" in data:
+        return None
+    token, ttl = data.get("access_token"), data.get("expires_in")
+    # OAuth 2.0では要求したscopeと同一なら応答のscopeは省略可能。
+    if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+            or data.get("token_type") != "Bearer" or data.get("scope", _INSPECTION_SCOPE) != _INSPECTION_SCOPE
+            or type(ttl) is not int or ttl <= 0):
+        return None
+    # JWTのexpは発行後のアクセストークンの失効時刻ではない。利用時間も別に制限する。
+    events_url = f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar, safe='')}/events"
+    grant = GoogleInspection(token, started + min(ttl, _INSPECTION_SECONDS), events_url)
+    grant.require_valid()
+    return grant
+
+
 async def _fetch_token_from_service_account(env, state):
     """
     JWT アサーションを使ってGoogle の OAuth トークンエンドポイントから
@@ -444,19 +517,7 @@ async def _fetch_token_from_service_account(env, state):
         _last_service_account_error = f"service_account_assertion_build_failed:{detail}"
         return None
 
-    body = (
-        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"
-        f"&assertion={assertion}"
-    )
-    # Google OAuth リクエスト
-    response = await fetch(
-        "https://oauth2.googleapis.com/token",
-        {
-            "method": "POST",
-            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-            "body": body,
-        },
-    )
+    response = await fetch(_TOKEN_URL, _token_request(assertion))
     # 読み取り
     if int(response.status) >= 400:
         body = await response.text()

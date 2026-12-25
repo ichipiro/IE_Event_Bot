@@ -80,7 +80,7 @@ node --test tools/run_calendar_browser_e2e.mjs
 ```bash
 .venv/bin/python -m pytest -q tests/test_meeting_migration.py tests/test_meeting_migration_ended.py \
   tests/test_meeting_migration_discord_off.py tests/test_meeting_reset.py tests/test_recurring_schedule_notifications.py \
-  tests/test_legacy_meeting_diagnostic.py
+  tests/test_legacy_meeting_diagnostic.py tests/test_meeting_migration_auth.py tests/test_meeting_reset_end_to_end.py
 ```
 
 架空の旧台帳・対応表・作成投稿から HTTP、Cron、DO Alarm を通し、停止中の書き込みと公開画面の遮断、認証と設定凍結、Webhook の保留・上限、初回に外部更新や再投稿をしないことを確認する。通常系列・単発との混在、次回選出、変更通知の返信先と元投稿の消失、前日通知と旧キャッシュも対象とする。Discord だけ延期された旧回は、選出が切り替わっても共通先に通知しないことを確認する。Google と Discord の両方向で Notion の手入力リンクが別の予定を指した場合や、Webhook が空でも Google に未反映の差分が残る場合を検証する。
@@ -88,6 +88,8 @@ node --test tools/run_calendar_browser_e2e.mjs
 - `test_legacy_meeting_diagnostic.py`：[停止前の読み取り診断](BACKEND.md#旧版の欠落回未選出系列の読み取り診断)で Wrangler と HTTPS を代替し、参照キー・宛先・操作の制限、匿名出力、台帳の変化、Discord 一覧と個別取得の食い違い、投稿候補の上限、Notion の重複、Google 全回の取得失敗を検証する。診断用の `NODE_OPTIONS` だけを渡した実際の Node.js で、ローカルスレッドが起動し、親・スレッドともファイル書き込み権限がないことも確認する（Node.js がなければこの1件はスキップ）。実際の認証、投稿の存否、公開範囲や系列の終了は確認しない。
 - `test_meeting_migration_discord_off.py`：[意図的に削除した通常系列](BACKEND.md#通常系列の-discord-停止を引き継ぐ場合)の署名付き停止確認、選出回と Notion 内外の照合、Discord 一覧と個別取得、初回保存中断からの復旧を検証する。未確認の未選出系列や旧定例会の記録不足で移行を止め、Google・内部 Notion の日時変更や差分なしの次回切り替えで Discord に再掲載・通知しないことを確認する。旧 ID が残る過去回の公開表示、一覧に戻った旧 ID の逆同期抑止、Google で取り消した回のアーカイブと再削除防止も対象とする。
 - `test_meeting_reset.py`：[設定待ちへの初期化](BACKEND.md#登録と通知を止めて手動で開始する場合)専用の点検と承認、Bot 作成・開催前の単一予定だけの削除、照会中や削除後の保存中に停止上限を超えたり通知窓に近づいたりした場合の中断、照合不一致・429・応答喪失・一部保存・再起動後の再実行拒否を確認する。待機中の取消、再選出、内部日時編集、古いキュー、公開画面、Worker 履歴取り込み、リンク欄を消したページの期限整理も対象。署名付きの手動確定、古い画面・対応表欠落・残件・停止版不一致の拒否、同じ回の再投稿抑止と返信先・リマインダーの引き継ぎを検証する。実サービスの削除可否や独立 CLI での待機対象除外は保証しない。
+- `test_meeting_migration_auth.py`：[移行点検の Google 認可](BACKEND.md#移行点検用の-google-認可)について、読み取りスコープ、対象カレンダー、リクエストごとの交換回数、通常認証・KV キャッシュの不使用を確認する。署名・交換に失敗した場合や、照会中、削除直前、保存途中で期限が切れた場合に、その後の書き込みや再送を止めることも検証する。
+- `test_meeting_reset_end_to_end.py`：架空の3系列で `/discord/interactions` から通常系列の Discord 停止、`check-reset` → `reset`、待機中の再選出、旧定例会だけの手動開始を通す。同じ回での再開と、次回に切り替わって古い確認画面を拒否する場合を分ける。通常系列は Notion 内外に掲載し、未選出だった系列は選出後も待機する。3系列の次回が同時刻でも、作成通知・リマインダーは手動開始した系列の指定先に各1件だけ届くことを代替 API で確認する。Discord の Ed25519 署名検証と Google 用 JWT の RS256 署名には一時鍵と Node.js の Web Crypto を使う（Node.js がない場合は2件ともスキップ）。OAuth 交換や外部 API、KV・DO のストレージはローカル代替であり、実サービスの認可や削除を検証するものではない。
 - `test_meeting_migration_ended.py`：通常系列の確認値、`COUNT` / `UNTIL`、全ページの照合、取消・延期・重複・取得失敗の拒否、各段階で根拠が変わった場合の停止、再選出時の公開抑止を確認する。終了確認済みの系列があっても、別の選出回の欠落は許さない。
 - `test_recurring_schedule_notifications.py`：初回掲載待ちと一覧欠落の区別、同一 ID の復帰、返信・リアクションの保留、古いキューとの混在、リマインダーの再開を確認する。親やスコープの不一致、未照合のまま処理枠を超えた場合、未選出行と不完全な開催日時、Google の由来情報による単発の削除可否、正式な親取消も検証する。
 - `test_meeting_migration.py`：移行中に最終回の選出が終わり、Discord だけ延期されても、変更通知・リマインダーを送らず停止することを確認する。移行後は新旧 snapshot で一覧欠落と索引の遅延を再現する。未選出行が残る場合、内外の片方しか残らない場合、内部リンクが別の単発を指す場合も、誤削除・元投稿記録の消失・復帰時の再投稿がないことを検証する。返信不能時の通常投稿禁止、登録や送信の応答喪失後の再試行抑止、旧回の再出現・単発化、公開画面と Notion 日時編集も対象とする。

@@ -18,6 +18,7 @@ from discord_notion_sync import (
 from discord_retry_state import split_snapshot
 from event_settings import EventOptions, MeetingDelivery, SeriesRule, decode_rules, protect_meetings, settings_scope
 from google_apply_sync import _resolve_discord_event_id_for_google_event, _sync_to_discord
+from google_auth import GoogleInspection
 from google_calendar_sync import run_google_delta_fetch
 from google_recurring import RECURRING_STATE_KEY
 from jobs import _run_reminder_events
@@ -205,6 +206,8 @@ async def _transition(state, transition: str, **fields) -> dict:
     if transition == "reset":
         extra = {"previous_rules": {sid: asdict(rule) for sid, rule in (await state.get_series_rules()).items()},
                  "waiting": {sid: asdict(rule) for sid, rule in state.waiting.items()}}
+    if transition != "read":
+        state._check_inspection()
     response = await state._settings_rpc("meeting_migration", config=config, transition=transition, **fields, **extra)
     if transition == "read":
         if response != {"ok": True, "phase": "hold"}:
@@ -248,6 +251,7 @@ class MigrationState(StateStore):
         self._approved = ""
         self._last_sync = 0.0
         self._first_reminder: float | None = None
+        self._inspection: GoogleInspection | None = None
         self._reselected: dict | None = None
         self._ended: dict[str, tuple[str, str]] = {}
         self.initial = False
@@ -316,10 +320,16 @@ class MigrationState(StateStore):
             records[sid] = {"rule": asdict(rule), "delivery": asdict(delivery)}
         return records
 
+    def _check_inspection(self) -> None:
+        # 通常運転中は点検を伴わない。点検時はロックやキューの照会中にも期限が切れ得る。
+        if self._inspection is not None:
+            self._inspection.require_valid()
+
     async def _check_owner(self) -> None:
         if not self._owner or self._require_owner is None:
             raise MigrationBlocked("meeting_lock_unavailable")
         await self._require_owner(self._owner)
+        self._check_inspection()
 
     async def bind_series_event(
         self, series_id: str, rule: SeriesRule, event: dict, discord_id: str, *, registration: str = "",
@@ -353,16 +363,22 @@ class MigrationState(StateStore):
             raise MigrationBlocked("meeting_settings_mismatch")
         if self._written.intersection(("map:gcal_notion", "map:gcal_discord", "discord:snapshot")):
             await self._load_pages()
+        self._check_inspection()
+
+    async def _inspect_delta(self) -> dict:
+        return await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True, inspection=self._inspection)
 
     async def inspect(self, *, projected: bool = False, reset: bool = False) -> dict:
         last = await self.get_sync_last_epoch()
         if not 0 < last <= time.time() or (not projected and last > int(self.env.MEETING_MIGRATION_START)):
             raise MigrationBlocked("meeting_legacy_sync_active")
         waiting = self.waiting if reset else None
-        result, self._ended, self._first_reminder = await inspect_legacy(self, projected=projected, waiting=waiting)
+        result, self._ended, self._first_reminder, self._inspection = await inspect_legacy(
+            self, projected=projected, waiting=waiting,
+        )
         if not self.initial:
             # Webhook が空でも未取得の変更はあり得る。終了時にも初回と同じ条件で点検する。
-            delta = await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True)
+            delta = await self._inspect_delta()
             await check_batch(self, delta, self._ended, waiting=waiting)
             if not projected:
                 self._reselected = delta["recurring_state"]
@@ -378,8 +394,9 @@ class MigrationState(StateStore):
 
     def _check_reset_window(self) -> None:
         # ロックが有効でも、照会中に停止上限や他の予定の通知窓に達し得る。
-        if not self._reselected or self._first_reminder is None:
+        if not self._reselected or self._first_reminder is None or self._inspection is None:
             raise MigrationBlocked("meeting_state_missing")
+        self._inspection.require_valid()
         _check_window(self.env, self._first_reminder, projected=False)
 
     async def _verify_reset(self, marker: dict) -> None:
@@ -446,7 +463,7 @@ class MigrationState(StateStore):
 
     async def run_initial(self) -> None:
         """照合済みの選出回だけを引き継ぎ、通常の新規作成・削除・逆同期には渡さない。"""
-        result = await run_google_delta_fetch(self.env, self, commit_cursor=False, strict_delta=True)
+        result = await self._inspect_delta()
         events = await check_batch(self, result, self._ended)
         await self.verify()
         await self.start_writes()
@@ -636,7 +653,7 @@ async def _control_locked(app, operation: str, approved: str, owner: str) -> Res
         raise MigrationBlocked("meeting_webhook_pending")
     # 操作とDOの実行世代も含め、別の中断や終了に前の承認を流用させない。
     fingerprint = digest([record, transition, state._approved, count])
-    await app._require_sync_owner(owner)
+    await state._check_owner()
     if operation in ("check", "check-reset"):
         if transition == "reset":
             state._check_reset_window()

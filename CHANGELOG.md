@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.0...v0.14.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **migration:** 旧定例会の移行点検でGoogleの認可を読み取り専用に制限 ([0ddab37](https://github.com/ichipiro/IE_Event_Bot/commit/0ddab3742434b16e2fc4399f62dfcd33568ca907))
+
 ## [0.14.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.13.3...v0.14.0) (2026-12-25)
 
 

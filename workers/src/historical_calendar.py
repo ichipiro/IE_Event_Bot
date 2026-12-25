@@ -9,8 +9,10 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfoNotFoundError
 
 from discord_calendar_data import CALENDAR_TIMEZONE, _event_time
+from event_settings import MeetingDelivery, SettingsError, pending_meeting_ids
 from google_apply_sync import _google_origin_discord_event_id, _prop, page_id_to_fill
 from notion_calendar_data import _notion_id, _text_property
+from state import StateStore
 
 from historical_google import GoogleHistoryReadError, read_google_history
 from historical_notion import HistoricalNotion, HistoricalNotionError, _is_hidden
@@ -197,7 +199,10 @@ async def plan_history(env, first: date, following: date, *, mapped_pages: dict 
         datetime.now(CALENDAR_TIMEZONE),
     )
     try:
+        pending, pending_uids = await pending_meeting_ids(env, StateStore(env))
         google = await read_google_history(env, first, following)
+    except SettingsError:
+        raise HistoryReadError("history_settings_unavailable") from None
     except GoogleHistoryReadError:
         raise HistoryReadError("history_google_read_failed") from None
     # ページ送りの途中で取り消された予定は、先のページの旧版も除外する。
@@ -205,6 +210,11 @@ async def plan_history(env, first: date, following: date, *, mapped_pages: dict 
     google_by_key: dict[tuple[str, date], list[_Item]] = defaultdict(list)
     for event in google:
         if _id(event.get("id")) in cancelled_ids:
+            continue
+        # 同名の通常予定を除外しないよう、件名・日付でグループ化する前に照合する。
+        if pending and (_id(event.get("id")) in pending or _id(event.get("recurringEventId")) in pending
+                        or _google_origin_discord_event_id(event) in pending
+                        or MeetingDelivery.fingerprint(event.get("iCalUID")) in pending_uids):
             continue
         item = _google_item(event)
         if item is not None and period.includes(item.span):

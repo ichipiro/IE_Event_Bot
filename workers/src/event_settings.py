@@ -51,11 +51,14 @@ class MeetingDelivery:
     posting: str = ""
     reminder_started: bool = False
     registering: str = ""
+    # 初期化で予定IDだけを取り替える回。指紋と宛先が一致したときだけ返信先を復元する。
+    reset_message: str = ""
 
     def __post_init__(self):
         if (not self.uid_hash or not all(isinstance(value, str) and (not value or re.fullmatch(r"[0-9a-f]{64}", value))
                     for value in (self.uid_hash, self.original, self.schedule, self.registering))
                 or bool(self.original) != bool(self.schedule)
+                or not isinstance(self.reset_message, str) or (self.reset_message and not self.original)
                 or not isinstance(self.posting, str) or (self.posting and not re.fullmatch(r"[0-9a-f]{32}", self.posting))
                 or type(self.reminder_started) is not bool):
             raise SettingsError("meeting_delivery_invalid")
@@ -80,15 +83,25 @@ class SeriesRule:
     meeting: MeetingDelivery | None = None
     # 移行中の切替も含め、旧回のGoogle IDとDiscord IDを対で保持する。
     retired: tuple[tuple[str, str], ...] = ()
+    setup_pending: bool = False
 
     def bind(self, google_id: str, discord_id: str, all_day: bool, *, migrating: bool) -> "SeriesRule":
+        if self.setup_pending:
+            raise SettingsError("meeting_setup_pending")
         updated = replace(self, google_id=google_id, discord_id=discord_id, all_day=all_day, binding_pending=False)
+        if migrating and not self.options.discord:
+            # 照合済みの公開系列。旧IDは逆同期を防ぐために残し、非公開の旧回には含めない。
+            if discord_id or self.options != EventOptions(discord=False) or self.meeting or self.retired:
+                raise SettingsError("meeting_settings_mismatch")
+            return replace(updated, withdrawn_id=self.discord_id or self.withdrawn_id)
         if (migrating or self.meeting) and (google_id, discord_id) != (self.google_id, self.discord_id):
             if self.discord_id and self.discord_id != discord_id:
                 updated = replace(updated, retired=(*self.retired, (self.google_id, self.discord_id)))
             if any(did == discord_id for _, did in updated.retired):
                 raise SettingsError("meeting_delivery_invalid")
-            if self.meeting:
+            if self.meeting and self.meeting.reset_message and self.google_id == google_id:
+                updated = replace(updated, meeting=replace(self.meeting, registering=""))
+            elif self.meeting:
                 updated = replace(updated, meeting=MeetingDelivery(
                     uid_hash=self.meeting.uid_hash,
                     reminder_started=self.google_id == google_id and self.meeting.reminder_started,
@@ -128,6 +141,10 @@ class SeriesRule:
             rule = cls(options=EventOptions(**options), **values)
         except (ValueError, TypeError, KeyError):
             raise SettingsError("event_settings_invalid") from None
+        if type(rule.setup_pending) is not bool or (rule.setup_pending and (
+                not rule.meeting or rule.meeting.registering or rule.meeting.posting or rule.binding_pending
+                or rule.discord_id or rule.options.public or rule.options.discord or not rule.projection_revision)):
+            raise SettingsError("event_settings_invalid")
         if (type(rule.revision) is not int or rule.revision < 1 or type(rule.all_day) is not bool
                 or type(rule.notice_revision) is not int or not 0 <= rule.notice_revision <= rule.revision
                 or type(rule.projection_revision) is not int or not 0 <= rule.projection_revision <= rule.revision
@@ -187,12 +204,18 @@ async def protect_meetings(storage, scope: str, records: dict) -> None:
     key = f"event-settings:{scope}"
     data = json.loads(await storage.get(key))
     rules = decode_rules(data)
-    if not rules or records.keys() != rules.keys():
+    if records.keys() != rules.keys() or not any(not rule.options.public for rule in rules.values()):
         raise SettingsError("meeting_settings_mismatch")
     for sid, rule in rules.items():
         record = records[sid]
-        if SeriesRule.decode(record["rule"]) != rule or rule.meeting is not None or rule.options.public:
+        if SeriesRule.decode(record["rule"]) != rule or rule.meeting is not None:
             raise SettingsError("meeting_settings_mismatch")
+        if rule.options.public:
+            if (rule.options.discord or record["delivery"] is not None or rule.binding_pending
+                    or not rule.google_id or not (rule.discord_id or rule.withdrawn_id)):
+                raise SettingsError("meeting_settings_mismatch")
+            data[sid] = asdict(rule.bind(rule.google_id, "", rule.all_day, migrating=True))
+            continue
         data[sid]["meeting"] = asdict(MeetingDelivery(**record["delivery"]))
     await storage.put(key, json.dumps(data, separators=(",", ":")))
 
@@ -280,6 +303,15 @@ async def settings_action(storage, payload: dict, *, locked: bool, migrating: bo
             if set(payload["options"]) != set(EventOptions.__dataclass_fields__):
                 raise SettingsError("event_settings_invalid")
             updated = replace(old, options=EventOptions(**payload["options"]), revision=old.revision + 1)
+            if "setup_uid" in payload:
+                options = old.options
+                if (migrating or not old.setup_pending or not meeting or meeting.uid_hash != payload["setup_uid"]
+                        or payload.get("setup_projection") != old.projection_revision
+                        or updated.options != replace(options, discord=True)
+                        or (options.creation and not options.creation_channel)
+                        or (options.reminder and not options.reminder_channel)):
+                    raise SettingsError("meeting_setup_invalid")
+                updated = replace(updated, setup_pending=False)
             if not old.revision and "binding" in payload:
                 binding = payload["binding"]
                 pending = bool(binding["google_id"] and not binding["discord_id"])
@@ -305,6 +337,40 @@ async def settings_action(storage, payload: dict, *, locked: bool, migrating: bo
     if payload["action"] == "save_event_settings":
         return {"ok": True, "rule": data[series_id]}, 200
     return {"ok": True}, 200
+
+
+async def pending_meeting_ids(env, state, *, internal_pages: set[str] | None = None) -> tuple[set[str], set[str]]:
+    """履歴取り込み・期限整理で保護する設定待ちの紐付けと系列UIDの指紋を返す。"""
+    rules = await state.get_series_rules() if settings_enabled(env) else {}
+    waiting = {sid: rule for sid, rule in rules.items() if rule.setup_pending}
+    if not waiting:
+        return set(), set()
+    registry = await state.get_json("sync:google_recurring")
+    if not registry or registry.get("calendar_id") != str(env.GOOGLE_CALENDAR_ID).strip():
+        raise SettingsError("event_settings_registry_invalid")
+    links = set(waiting)
+    uids = set()
+    for sid, rule in waiting.items():
+        if not rule.meeting:
+            raise SettingsError("meeting_delivery_invalid")
+        uids.add(rule.meeting.uid_hash)
+        links.update((rule.google_id, rule.withdrawn_id, registry["series"].get(sid, {}).get("selected_id", "")))
+        links.update(link for pair in rule.retired for link in pair)
+    if internal_pages is not None:
+        # 手編集でリンク欄が消えても、初期化時に照合した内部ページを期限整理から守る。
+        try:
+            mapping = await state.get_json("map:gcal_notion")
+        except Exception:
+            raise SettingsError("event_settings_unavailable") from None
+        pages = mapping.get("internal") if isinstance(mapping, dict) else None
+        if not isinstance(pages, dict) or any(rule.google_id and rule.google_id not in pages for rule in waiting.values()):
+            raise SettingsError("event_settings_registry_invalid")
+        for gid in links & pages.keys():
+            page = pages[gid]
+            if not isinstance(page, str) or not page.strip():
+                raise SettingsError("event_settings_registry_invalid")
+            internal_pages.add(page.replace("-", "").lower())
+    return links - {""}, uids
 
 
 async def discord_series(

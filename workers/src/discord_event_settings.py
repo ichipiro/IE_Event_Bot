@@ -8,7 +8,7 @@ from datetime import datetime
 
 from discord_calendar_data import CALENDAR_TIMEZONE
 from event_settings import EventOptions, SeriesRule, SettingsError, selected_binding, settings_enabled, settings_scope
-from google_recurring import RECURRING_STATE_KEY
+from google_recurring import RECURRING_STATE_KEY, _event_time
 from meeting_migration import enabled as migrating
 from state import StateStore
 
@@ -89,6 +89,13 @@ def _listing(user: str, entries: dict, page: int) -> dict:
     }], nav)
 
 
+def _can_start(entry: dict, options: EventOptions) -> bool:
+    return bool(entry.get("selected_id") and entry.get("schedule")
+                and _event_time(entry["schedule"], "start") > datetime.now(CALENDAR_TIMEZONE)
+                and (not options.creation or options.creation_channel)
+                and (not options.reminder or options.reminder_channel))
+
+
 def _detail(user: str, key: str, entry: dict, rule: SeriesRule, action: str) -> dict:
     def control(name: str) -> str:
         return f"ieevt:{user}:{name}:{key}:{rule.revision}"
@@ -97,7 +104,7 @@ def _detail(user: str, key: str, entry: dict, rule: SeriesRule, action: str) -> 
         return "ON" if enabled else "OFF"
 
     def destination(channel: str) -> str:
-        return f"<#{channel}>" if channel else "既定の通知先"
+        return f"<#{channel}>" if channel else ("未指定" if rule.setup_pending else "既定の通知先")
 
     options = rule.options
     title = _title(entry).replace("`", "｀")
@@ -107,6 +114,9 @@ def _detail(user: str, key: str, entry: dict, rule: SeriesRule, action: str) -> 
         "hide": ("選出中の回の外部Notionページをアーカイブします。Discordの設定は変わりません。", "内部公開に変更"),
         "reset": ("外部公開・Discord登録・両通知をON、通知先を既定、リマインダーを前日に戻します。", "初期化"),
     }
+    if rule.setup_pending and not entry.get("selected_id"):
+        return _response(f"{header}\n設定待ち：次回が見つかっても、設定を確定するまで登録・通知は停止します。",
+                         [_button(f"ieevt:{user}:list:-:0", "一覧")])
     if action in confirmations:
         prompt, label = confirmations[action]
         return _response(f"{header}\n{prompt}", [
@@ -117,9 +127,17 @@ def _detail(user: str, key: str, entry: dict, rule: SeriesRule, action: str) -> 
     text = (f"{header}\n{visibility} ／ Discord登録：{status(options.discord)}\n"
             f"作成・日程変更：{status(options.creation)} → {destination(options.creation_channel)}\n"
             f"リマインダー：{status(options.reminder)} → {destination(options.reminder_channel)} ／ {when}")
-    if not options.discord:
+    if rule.setup_pending:
+        text = (f"{header}\n設定待ち：Notion・Discordの登録と全通知は停止中です。\n"
+                f"開始後：Notion内部のみ ／ Discord登録：ON\n"
+                f"作成・日程変更：{status(options.creation)} → {destination(options.creation_channel)}\n"
+                f"リマインダー：{status(options.reminder)} → {destination(options.reminder_channel)} ／ {when}\n"
+                "ONにした通知の宛先を選んでください。確定すると次回以降にも適用されます。")
+        if rule.meeting and rule.meeting.reset_message and rule.google_id == entry["selected_id"]:
+            text += "\nこの回の作成通知は再投稿しません。日程変更は元投稿と同じ通知先にだけ返信します。"
+    elif not options.discord:
         text += "\nDiscord登録がOFFの間、下記の通知設定は保持されますが送信されません。"
-    if action not in ("show", "select"):
+    if not rule.setup_pending and action not in ("show", "select"):
         text += "\n保存しました。"
         if not rule.binding_pending:
             text += "登録・公開の変更は次回同期で反映されます。"
@@ -135,6 +153,12 @@ def _detail(user: str, key: str, entry: dict, rule: SeriesRule, action: str) -> 
                 for name, label in zip(_CHANNEL_ACTIONS, ("作成・日程変更の通知先", "リマインダーの通知先"), strict=True)]
     hours = [{"label": f"当日 {hour}:00 JST", "value": str(hour), "default": hour == options.hour} for hour in range(24)]
     timing = [{"type": 3, "custom_id": control("hour"), "placeholder": "当日通知に変更（日本時間）", "options": hours}]
+    if rule.setup_pending:
+        actions = [_button(control("timing"), "前日に変更" if options.same_day else f"当日{options.hour}時に変更")]
+        if _can_start(entry, options):
+            actions.append(_button(control("confirm_setup"), "設定を確定して開始"))
+        actions.append(_button(f"ieevt:{user}:list:-:0", "一覧"))
+        return _response(text, toggles[2:], *channels, timing, actions)
     return _response(text, toggles, *channels, timing, [
         _button(control("timing"), "前日に変更" if options.same_day else f"当日{options.hour}時に変更"),
         _button(control("default_creation"), "作成先を既定に"), _button(control("default_reminder"), "リマインド先を既定に"),
@@ -195,6 +219,7 @@ async def settings_view(env, user: str, data: dict) -> dict:
             or not isinstance(registry.get("series"), dict)):
         raise SettingsError("invalid_registry")
     entries = {}
+    rules = await state.get_series_rules()
     legacy = migrating(env) and any(not row.get("title") for row in registry["series"].values())
     mapping = await state.get_gcal_discord_map() if legacy else {}
     snapshot = await state.get_discord_snapshot() if legacy else {}
@@ -207,7 +232,10 @@ async def settings_view(env, user: str, data: dict) -> dict:
                 if row.get("id") == did and isinstance(row.get("name"), str):
                     entry = {**entry, "title": row["name"]}
         # Discordの100文字制限内に収め、一覧の並び替えで操作対象を変えない。
-        digest = hashlib.sha256(f"{scope}:{sid}".encode()).hexdigest()[:20]
+        identity = f"{scope}:{sid}"
+        if sid in rules and rules[sid].setup_pending:
+            identity += json.dumps([entry["selected_id"], entry.get("schedule"), entry.get("title")], sort_keys=True)
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:20]
         if digest in entries:
             raise SettingsError("ambiguous_series")
         entries[digest] = (sid, entry)
@@ -216,12 +244,20 @@ async def settings_view(env, user: str, data: dict) -> dict:
     if action == "select":
         key = _selected(data)
     if key not in entries:
-        raise SettingsError("series_missing")
+        raise SettingsError("event_settings_conflict" if action == "confirm_setup" else "series_missing")
     sid, entry = entries[key]
-    rule = (await state.get_series_rules()).get(sid, SeriesRule())
+    rule = rules.get(sid, SeriesRule())
     if action != "select" and revision != rule.revision:
         raise SettingsError("event_settings_conflict")
-    if action not in ("show", "select", "stop", "hide", "reset"):
+    if rule.setup_pending and action not in ("show", "select") and (
+            not entry.get("selected_id") or action not in (*_CHANNEL_ACTIONS, "creation", "reminder", "hour", "timing", "confirm_setup")):
+        raise SettingsError("invalid_action")
+    if action == "confirm_setup":
+        if not rule.setup_pending or not _can_start(entry, rule.options):
+            raise SettingsError("event_settings_conflict")
+        rule = await state.save_series_rule(sid, revision, replace(rule.options, discord=True), setup_entry=entry)
+        key = hashlib.sha256(f"{scope}:{sid}".encode()).hexdigest()[:20]
+    elif action not in ("show", "select", "stop", "hide", "reset"):
         options = _change(rule.options, action, data, str(env.DISCORD_GUILD_ID).strip())
         rule = await state.save_series_rule(sid, revision, options)
     return _detail(user, key, entry, rule, action)

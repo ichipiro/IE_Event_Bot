@@ -100,11 +100,18 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 
 `google_id`、`discord_id`、`all_day` は開催回の紐付け、`withdrawn_id` は取り下げ対象を識別するための ID。設定は次回の選出や改名でリセットしない。
 
+[Discord 停止を引き継ぐ通常系列](BACKEND.md#通常系列の-discord-停止を引き継ぐ場合)の初回は `projection` を `[true, false, projection_revision]` とし、対応表・Notion のリンクは変更しない。移行中の変更反映時、遅くとも `complete` で旧 Discord 予定 ID を `withdrawn_id` に残し、`discord_id` を空にする。`meeting` や `retired` は付けず、通常系列の過去の公開行を隠さない。
+
 旧定例会は移行中の切り替えから `retired` に過去の Google 開催回 ID と Discord 予定 ID の組を残す。旧 ID は逆同期・通知に使わず、公開画面でもどちらかの ID が一致する行を隠す。`complete` で `event-settings:<scope>` の該当設定に `meeting` を追加する。移行変数を外しても残る。
 
 - `uid_hash`、`original`、`schedule`：iCalUID、作成投稿のチャンネルとメッセージ ID の組、日程の各指紋。新規掲載待ちでは後者2つは空。
 - `registering`、`posting`：それぞれ登録と投稿の着手を識別する値。登録は現物照合後の紐付け、投稿は応答と queue・snapshot 保存後の確定で解除する。成否不明時に時間だけで解除しない。
 - `reminder_started`：旧キャッシュの送信済み記録を引き継ぎ、以後は送信前に立てる。同じ Google 開催回を再登録しても維持する。到達の証明ではない。
+- `reset_message`：初期化で削除した Discord 予定の作成通知メッセージ ID。Notion の「メッセージID」（予定 ID）とは別。再登録した同じ回の作成通知は抑止し、宛先と投稿 ID が `original` に一致するときだけ返信先として使う。別の回への紐付けで空に戻す。
+
+[設定待ちへの初期化](BACKEND.md#登録と通知を止めて手動で開始する場合)では `setup_pending=true`、公開・Discord 登録・両通知 OFF、台帳の `projection` は `[false, false, projection_revision]` から始める。未選出も含めて `meeting.uid_hash` を保持し、削除対象には `withdrawn_id` と `retired` を残す。待機中は DO の紐付けを更新せず、台帳の選出回だけが変わる。期限整理ではリンク欄に加え `map:gcal_notion.internal` のページ ID でも保護する。
+
+`setup_pending` と `reset_message` のない旧形式はそれぞれ `false` と空文字として読む。通知設定の保存では待機を解除しない。明示確定時に台帳・Discord 対応表・Google 反映キューと DO の UID・停止版を照合し、該当系列の `setup_pending` を解除して Discord 登録と反映版を更新する。
 
 初回保存では `sync:google_recurring` の選出回を `map:gcal_discord` と照合する。Discord ID がなく、台帳の `apply_pending` または `sync:google_apply_queue` のいずれかが同じ回の繰り越しを示す場合は保存を拒否し、初回反映を優先する。それ以外で選出回の Discord ID がない場合、次の登録記録で未登録と照合待ちを区別する。
 
@@ -140,7 +147,9 @@ Notion の日程変更は通常の同期ロック内で処理する。最近編�
 
 E2E manifest は cleanup が必要な間だけ実 ID を保持し、clean 化後は SHA-256 fingerprint へ置き換える。`google_notion`、`webhook_dispatch`、`webhook_change` は Google event ID と Notion page ID、`google_discord` と `discord_google` は Google event ID と Discord Scheduled Event ID、`discord_notion` は Discord Scheduled Event ID と Notion page ID、`qa_notification` は Notion Q&A page ID と Discord message ID、`reminder` は Discord Scheduled Event ID と message ID、`notion_cleanup` は期限到来 page ID と将来日時 page ID を同じ run ID で保持し、片方でも cleanup または所有権確認に失敗すれば dirty を維持する。`webhook_dispatch` はさらにrun専用channel IDとmessage numberを保持し、同じrun IDが所有するDurable Object重複状態だけを削除する。`webhook_delivery`は外部request前にrun専用channel IDを保持し、watch応答と初回通知のどちらが先でも同一resource IDだけを原子的に紐付ける。`webhook_change`はさらにevent更新前cursor、最初の`exists` message number、dispatch要約を保持し、後続の`exists`通知は新たなdispatchへ進めない。watch停止とrun所有重複状態の削除が成功してからeventとpageを回収し、channel / resource / message numberと外部資源IDをfingerprintへ置き換える。run ID、service、kind、サイズを Durable Object 側でも検証し、`SYNC_COORDINATOR` がない場合は KV へフォールバックせず失敗させる。
 
-旧定例会の移行記録は `global` に置く。未作成を `hold` とし、`ready → busy → saving → running → closed` と進む。`running` の全体同期・Discord 単独同期・リマインダーは `busy` を経て成功時に基準を更新する。指紋には全シリーズ設定、選出台帳、両対応表、Discord snapshot、両同期キュー、適用済み版、カーソル、リマインダーキャッシュと snapshot に対応する内部ページの日時基準・通知印を含める。KV 伝播中に値が揃わなければ処理を見送る。移行記録はバックアップではなく、終了してもシリーズ設定や Webhook キューを消去しない。
+旧定例会の移行記録は `global` に置く。未作成を `hold` とする。初期化は `hold → resetting → closed`。`resetting` には承認対象の状態・再選出結果・停止設定を含む指紋と所有者を残し、同じ所有者による完了しか許可しない。Discord 側の削除と KV 保存は DO と一体の取引ではない。中断時に着手印を消さない。
+
+旧設定を引き継ぐ場合は `hold → ready → busy → saving → running → closed` と進む。`running` の全体同期・Discord 単独同期・リマインダーは `busy` を経て成功時に基準を更新する。指紋には全シリーズ設定、選出台帳、両対応表、Discord snapshot、両同期キュー、適用済み版、カーソル、リマインダーキャッシュに加え、snapshot に対応する回と Discord 停止を引き継ぐ回の内部ページの日時基準・通知印を含める。KV 伝播中に値が揃わなければ処理を見送る。移行記録はバックアップではなく、終了してもシリーズ設定や Webhook キューを消去しない。
 
 `mark_google_message_seen`・`claim_google_message`・`finish_google_message`は、当該DOの`gcal_msg:`を最大100件ずつ走査する。期限切れの通常値だけを削除し、有効claim・E2E所有値・判定不能な形式を保持する。50msは一覧取得後のループ内予算で、I/Oを含む全処理の時間上限ではない。cursorで次回へ続行し、既存WebhookキューのAlarmは変更しない。通知操作がなければ期限切れ値は残る。詳細は[今回の検証記録](e2e/E2E-SYNC-REGRESSIONS-20261109.md)を参照する。
 

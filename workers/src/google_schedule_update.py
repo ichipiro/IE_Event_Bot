@@ -112,9 +112,9 @@ async def fetch(url: str, options: dict[str, Any] | None = None) -> Any:
         return await _runtime_fetch(url, opts)
 
 
-async def _request(url: str, options: dict) -> tuple[Any, int]:
+async def _request(url: str, options: dict, *, fetch_impl=None) -> tuple[Any, int]:
     try:
-        response = await fetch(url, options)
+        response = await (fetch_impl or fetch)(url, options)
         return response, int(response.status)
     except Exception:
         raise GoogleScheduleError("google_schedule_request_failed") from None
@@ -159,8 +159,8 @@ def _event_request(env, token: str, event_id: str, series_id: str | None) -> tup
     return url, headers
 
 
-async def _read_event(url: str, headers: dict, event_id: str, series_id: str | None) -> dict | None:
-    response, status = await _request(url, {"method": "GET", "headers": headers})
+async def _read_event(url: str, headers: dict, event_id: str, series_id: str | None, *, fetch_impl=None) -> dict | None:
+    response, status = await _request(url, {"method": "GET", "headers": headers}, fetch_impl=fetch_impl)
     if status in (404, 410):
         return None
     if status != 200:
@@ -171,10 +171,10 @@ async def _read_event(url: str, headers: dict, event_id: str, series_id: str | N
     return current_event
 
 
-async def read_google_schedule_event(env, token: str, event_id: str, series_id: str | None) -> dict | None:
+async def read_google_schedule_event(env, token: str, event_id: str, series_id: str | None, *, fetch_impl=None) -> dict | None:
     """設定したカレンダーから、同期対象の予定と現在の日時を取得する。"""
     url, headers = _event_request(env, token, event_id, series_id)
-    return await _read_event(url, headers, event_id, series_id)
+    return await _read_event(url, headers, event_id, series_id, fetch_impl=fetch_impl)
 
 
 async def set_google_occurrence_schedule(

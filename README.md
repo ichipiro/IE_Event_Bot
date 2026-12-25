@@ -233,7 +233,7 @@ Google で選出中の登録済み予定が Discord の一覧から消えても�
 
 `INTERNAL_API_TOKEN` と `GCAL_WEBHOOK_TOKEN` は Wrangler Secret として登録します。`GCAL_WEBHOOK_TOKEN` には推測しにくいランダム値を使い、Google Calendar の上限である256文字以内にします。値は `workers/wrangler.jsonc` や文書へ保存しません。
 
-Google 認証ソースの優先順:
+通常同期の Google 認証ソースの優先順:
 
 1. `GOOGLE_API_BEARER_TOKEN`
 2. KV キャッシュ
@@ -253,6 +253,9 @@ Google 認証ソースの優先順:
 - `DISCORD_GUILD_ID`: 対象 Discord サーバー（Guild）ID
 
 ### 7.2 Google 認証ソース（優先順）
+
+[旧定例会の移行点検](docs/BACKEND.md#移行点検用の-google-認可)は例外です。設定済みのサービスアカウントで予定の読み取り専用認可を取得し、以下の通常同期の優先順は使いません。
+
 1. `GOOGLE_API_BEARER_TOKEN`
 2. KV キャッシュ (`google:access_token`, `google:expires_at`) ※ `/admin/google-token` で登録可能
 3. `GOOGLE_TOKEN_BROKER_URL` + `GOOGLE_TOKEN_BROKER_AUTH`

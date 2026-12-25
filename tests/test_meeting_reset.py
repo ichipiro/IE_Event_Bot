@@ -36,9 +36,10 @@ _UID = "old@example.test"
 
 
 class ResetScenario(RemovedScenario):
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, *, stop_course=True):
         super().__init__(monkeypatch)
-        self.stop()
+        if stop_course:
+            self.stop()
         self.worker.env.MEETING_MIGRATION_EXPECTED = "3:1"
         migration._change_json(self, RECURRING_STATE_KEY, lambda obj: obj["series"].update({_IDLE: {
             "ical_uid": _UID, "selected_id": "", "content_hash": "", "schedule": None,
@@ -56,7 +57,8 @@ class ResetScenario(RemovedScenario):
         response = migration._request(self.worker, _PREVIEW)
         result = asyncio.run(response.json())
         assert response.status == 200, result
-        assert result["action"] == "reset" and result["phase"] == "hold"
+        assert result["ok"] and result["action"] == "reset" and result["phase"] == "hold" and result["target"] == "closed"
+        assert (result["selected"], result["private"], result["webhooks"]) == (2, 1, 0)
         assert (result["deletions"], result["waiting"], result["discord_off"], result["ended"]) == (1, 2, 1, 0)
         assert all(value not in str(result) for value in (_DID, _UID, _SERIES, "定例会", "message-1"))
         assert response.headers["cache-control"] == "no-store"

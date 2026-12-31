@@ -466,7 +466,7 @@ class GoogleInspection:
         return response
 
 
-async def request_google_inspection(env) -> GoogleInspection | None:
+async def request_google_inspection(env, *, deadline: int | None = None) -> GoogleInspection | None:
     """通常のBearer・KV・ブローカーや診断用のエラー保存を経由しない。"""
     calendar = _env_text(env, "GOOGLE_CALENDAR_ID")
     info = _load_service_account_info_from_env(env)
@@ -474,8 +474,14 @@ async def request_google_inspection(env) -> GoogleInspection | None:
             or not all(isinstance(info.get(key), str) and info[key].strip() for key in ("client_email", "private_key"))):
         return None
     started = time.time()
+    expires_at = started + _INSPECTION_SECONDS
+    if deadline is not None:
+        # 専用接続確認では署名中に操作の承認期限を越えた場合も交換を送らない。
+        expires_at = min(expires_at, deadline)
+        if started >= expires_at:
+            return None
     assertion = await _build_service_account_assertion(info, _INSPECTION_SCOPE)
-    if not assertion or time.time() >= started + _INSPECTION_SECONDS:
+    if not assertion or time.time() >= expires_at:
         return None
     # 応答喪失やリダイレクトでJWTを再送しない。エラー本文も保持しない。
     response = await _runtime_fetch(_TOKEN_URL, **_token_request(assertion), redirect="manual")
@@ -492,7 +498,9 @@ async def request_google_inspection(env) -> GoogleInspection | None:
         return None
     # JWTのexpは発行後のアクセストークンの失効時刻ではない。利用時間も別に制限する。
     events_url = f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar, safe='')}/events"
-    grant = GoogleInspection(token, started + min(ttl, _INSPECTION_SECONDS), events_url)
+    if ttl < _INSPECTION_SECONDS:
+        expires_at = min(expires_at, started + ttl)
+    grant = GoogleInspection(token, expires_at, events_url)
     grant.require_valid()
     return grant
 

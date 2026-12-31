@@ -89,6 +89,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare public test inputs
+        run: bash .github/scripts/prepare-public-inputs.sh validation
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -115,8 +118,8 @@ jobs:
           pytest -q --junitxml=test-results/pytest.xml
       - name: MCP and workflow contract tests
         run: npm run test:mcp
-      - name: Real Cron contract tests
-        run: node --test tools/run_cron_e2e.test.mjs
+      - name: Real Cron and calendar registration contract tests
+        run: node --test tools/run_cron_e2e.test.mjs tools/register_discord_calendar.test.mjs
       - name: E2E configuration checks
         run: |
           python tools/validate_e2e_mcp_config.py
@@ -152,6 +155,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare public Cron Worker sources
+        if: ${{ inputs.mode != 'read-only-real-cron-diagnostics' }}
+        run: bash .github/scripts/prepare-public-inputs.sh worker
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
@@ -214,6 +221,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare public E2E Worker sources
+        if: ${{ startsWith(inputs.mode, 'deploy-and-') }}
+        run: bash .github/scripts/prepare-public-inputs.sh worker
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:

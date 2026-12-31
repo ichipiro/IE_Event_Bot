@@ -7,6 +7,12 @@
 - 推測より、リポジトリ内で確認できるコード、設定、文書を優先する。
 - 人間向けの説明、コメント、文書は原則として日本語で記述する。
 
+## 分割後の参照先
+
+公開 CI 用の `tests/` は実装と同じ PR で更新する。`docs/` の共有文書、非公開の追加テスト、`workers/src/e2e/`、Node のテストとブラウザー試験は開発リポジトリ（dev）で管理する。`.github/`、リリース設定、各種依存定義と運用ツールはこのリポジトリに残す。
+
+開発文書は対応する dev 版を参照する。公開側だけで作業する場合、分割時の `docs/DEVELOPMENT.md` は `git --no-replace-objects show 0fb48fa643aa72844c9039c569463bf681413566:docs/DEVELOPMENT.md` で読める。必要な文書が読めない場合や、規則の改訂がある場合は作業前に該当版の提示を求める。
+
 ## 指示の優先順位
 
 このリポジトリでは、以下の順序で指示を適用する。
@@ -95,9 +101,11 @@ python -m pip install -r workers/requirements.txt
 - 確認前に、対象アカウント・Worker、正式タグとcommit SHA、設定の変更・保持範囲、検証結果と未解決事項、実行コマンドと切り戻し方針を提示できる状態にする。
 - GitHub Release、E2E、認証の完了や、一般的な作業依頼を本番デプロイの承認として扱わない。このフローを定める依頼自体もデプロイ承認には含めない。
 - 本番へのversion upload、通信の切り替え、切り戻しも承認の対象とする。承認済みの対象・版・設定・実行範囲が変わった場合は、変更内容を示して再確認する。同じ承認範囲での確認は繰り返さない。
-- 承認後はエージェントが反映と稼働版の照合を行い、実行結果を報告する。詳細は[本番デプロイの承認手順](docs/fork-upstream-workflow.md#20-本番workerのデプロイ)を参照する。
+- 承認後はエージェントが反映と稼働版の照合を行い、実行結果を報告する。[本番承認手順](README.md#本番承認手順)と開発リポジトリの `docs/fork-upstream-workflow.md` 第20節を参照する。
 
 ## 検証
+
+以下の静的検査・単体テストは、[公開版の準備手順](README.md#公開版のローカル検査)に従った使い捨ての checkout、または dev の `tools/prepare_workspace.py` で作った一時ディレクトリで行う。公開 CI のテストには試験用 Worker の展開が必要。本番デプロイ用の checkout には展開しない。Git の差分は各リポジトリの作業ツリーで確認する。
 
 依存関係の基本確認:
 
@@ -144,29 +152,29 @@ pytest -q
 
 - [`README.md`](README.md)
   - リポジトリの概要、機能、設定、初期確認。
-- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+- `docs/DEVELOPMENT.md`
   - 開発ルール、変更方針、コミット規則。
 
 ## 設計・要件
 
-- [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)
+- `docs/REQUIREMENTS.md`
   - 実行環境、依存パッケージ、外部サービス、検証要件。
-- [`docs/FRONTEND.md`](docs/FRONTEND.md)
+- `docs/FRONTEND.md`
   - フロントエンドの有無と HTTP インターフェースの境界。
-- [`docs/BACKEND.md`](docs/BACKEND.md)
+- `docs/BACKEND.md`
   - Cloudflare Python Workers の構成と同期フロー。
-- [`docs/SECURITY.md`](docs/SECURITY.md)
+- `docs/SECURITY.md`
   - 認証、シークレット、外部 API、運用上の安全対策。
-- [`docs/DB-SCHEMA.md`](docs/DB-SCHEMA.md)
+- `docs/DB-SCHEMA.md`
   - Notion、Workers KV、Durable Object のデータ設計。
-- [`docs/REFERENCES.md`](docs/REFERENCES.md)
+- `docs/REFERENCES.md`
   - 実装根拠となるリポジトリ内資料と外部仕様。
 
 ## 詳細資料
 
-- [`docs/TESTING.md`](docs/TESTING.md)
+- `docs/TESTING.md`
   - 外部通信を遮断したローカル単体テストの構成、実行方法、検証境界。
-- [`docs/e2e/E2E-PLAN.md`](docs/e2e/E2E-PLAN.md)
+- `docs/e2e/E2E-PLAN.md`
   - E2E の計画。検証記録と監査資料は `docs/e2e/` にまとめる。
 - `docs/Event_Bot仕様書.md`
   - 追跡対象外で維持するローカル機能仕様書。
@@ -176,20 +184,20 @@ pytest -q
   - 追跡対象外で維持する運用上のローカル補助。
 - `docs/do-kv-design.md`
   - 追跡対象外で維持する状態設計のローカル補助。
-- [`docs/fork-upstream-workflow.md`](docs/fork-upstream-workflow.md)
+- `docs/fork-upstream-workflow.md`
   - Fork、Upstream、Pull Request、Release、同期の運用。
 - [`CHANGELOG.md`](CHANGELOG.md)
   - Release Please が更新する公開リリース履歴。
 
 ## 作業管理
 
-- [`docs/ISSUES.md`](docs/ISSUES.md)
+- `docs/ISSUES.md`
   - コードと設定から確認できる未解決事項。
-- [`docs/GOAL.md`](docs/GOAL.md)
+- `docs/GOAL.md`
   - プロジェクトの目標と完了条件。
 - `docs/work/WORKLOG.md`
   - 文書化を含むローカル作業履歴。Git管理外。
 - `docs/work/AUTH.md`
   - 認証方式・保存先・確認状態のローカル整理。認証情報の値は保存せず、Git管理外とする。
-- [`docs/CHANGELOG.md`](docs/CHANGELOG.md)
+- `docs/CHANGELOG.md`
   - プロジェクト文書の変更履歴。

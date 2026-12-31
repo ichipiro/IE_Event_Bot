@@ -6,14 +6,6 @@ from uuid import uuid4
 
 from workers import DurableObject, Response
 
-from e2e.e2e_discord_batch_state import valid_batch_transition
-from e2e.e2e_discord_fixture_state import valid_fixture_transition
-from e2e.e2e_discord_delta_state import delta_owner_matches, delta_ready_to_resume, valid_delta_checkpoint
-from e2e.e2e_discord_kv_state import valid_transition
-from e2e.e2e_sync_lock_probe import valid_lock_transition
-from e2e.e2e_sync_fault_probe import valid_fault_transition
-from e2e.e2e_google_sync_state import valid_google_transition
-
 
 _E2E_MANIFEST_KINDS = {
     "schedule_features": "schedule_features",
@@ -213,9 +205,6 @@ class SyncCoordinator(DurableObject):
         if action == "enqueue_google_webhook":
             from google_webhook_queue import queue_action
             return await queue_action(self.ctx.storage, payload)
-        if action == "clear_google_webhook_queue":
-            from google_webhook_queue import clear_queue
-            return await clear_queue(self.ctx.storage, payload)
 
         # ロック要求処理
         if action == "acquire":
@@ -285,10 +274,6 @@ class SyncCoordinator(DurableObject):
             )
             return {"ok": True, "last_epoch": last_epoch}, 200
 
-        if action == "e2e_watch_shared":
-            from e2e.e2e_watch_shared_probe import watch_rpc
-            return await watch_rpc(self.ctx.storage, payload)
-
         if action in ("mark_google_message_seen", "claim_google_message", "finish_google_message"):
             channel_id = str(payload.get("channel_id") or "").strip()
             message_number = str(payload.get("message_number") or "").strip()
@@ -354,6 +339,30 @@ class SyncCoordinator(DurableObject):
                 json.dumps(record, ensure_ascii=False),
             )
             return {"ok": True, "duplicate": False, "expires_at": next_expires_at}, 200
+
+        # ここからは試験専用の RPC。本番には e2e パッケージを配布しない。
+        if "e2e" not in action and action != "clear_google_webhook_queue":
+            return {"ok": False, "error": "invalid_action"}, 400
+        try:
+            from e2e.e2e_discord_batch_state import valid_batch_transition
+            from e2e.e2e_discord_fixture_state import valid_fixture_transition
+            from e2e.e2e_discord_delta_state import delta_owner_matches, delta_ready_to_resume, valid_delta_checkpoint
+            from e2e.e2e_discord_kv_state import valid_transition
+            from e2e.e2e_sync_lock_probe import valid_lock_transition
+            from e2e.e2e_sync_fault_probe import valid_fault_transition
+            from e2e.e2e_google_sync_state import valid_google_transition
+        except ModuleNotFoundError as exc:
+            if exc.name != "e2e":
+                raise
+            return {"ok": False, "error": "invalid_action"}, 400
+
+        if action == "clear_google_webhook_queue":
+            from google_webhook_queue import clear_queue
+            return await clear_queue(self.ctx.storage, payload)
+
+        if action == "e2e_watch_shared":
+            from e2e.e2e_watch_shared_probe import watch_rpc
+            return await watch_rpc(self.ctx.storage, payload)
 
         if action == "clear_e2e_google_message_seen":
             channel_id = str(payload.get("channel_id") or "").strip()

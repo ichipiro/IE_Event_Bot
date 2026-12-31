@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.1...v0.14.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **auth:** Google点検用認可に操作期限を指定可能にする ([f36ca21](https://github.com/ichipiro/IE_Event_Bot/commit/f36ca21874982c378d5d85eae236db8d20f4ac0c))
+
 ## [0.14.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.0...v0.14.1) (2026-12-25)
 
 

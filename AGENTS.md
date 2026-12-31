@@ -9,7 +9,7 @@
 
 ## 分割後の参照先
 
-`docs/` の共有文書、`tests/`、`workers/src/e2e/`、Node のテストとブラウザー試験は開発リポジトリ（dev）で管理する。`.github/`、リリース設定、各種依存定義と運用ツールはこのリポジトリに残す。
+公開 CI 用の `tests/` は実装と同じ PR で更新する。`docs/` の共有文書、非公開の追加テスト、`workers/src/e2e/`、Node のテストとブラウザー試験は開発リポジトリ（dev）で管理する。`.github/`、リリース設定、各種依存定義と運用ツールはこのリポジトリに残す。
 
 開発文書は対応する dev 版を参照する。公開側だけで作業する場合、分割時の `docs/DEVELOPMENT.md` は `git --no-replace-objects show 0fb48fa643aa72844c9039c569463bf681413566:docs/DEVELOPMENT.md` で読める。必要な文書が読めない場合や、規則の改訂がある場合は作業前に該当版の提示を求める。
 
@@ -105,7 +105,7 @@ python -m pip install -r workers/requirements.txt
 
 ## 検証
 
-以下の静的検査・単体テストは、[公開版の準備手順](README.md#公開版のローカル検査)に従った使い捨ての checkout、または dev の `tools/prepare_workspace.py` で作った一時ディレクトリで行う。テスト資材のない本番用 checkout では実行しない。Git の差分は各リポジトリの作業ツリーで確認する。
+以下の静的検査・単体テストは、[公開版の準備手順](README.md#公開版のローカル検査)に従った使い捨ての checkout、または dev の `tools/prepare_workspace.py` で作った一時ディレクトリで行う。公開 CI のテストには試験用 Worker の展開が必要。本番デプロイ用の checkout には展開しない。Git の差分は各リポジトリの作業ツリーで確認する。
 
 依存関係の基本確認:
 

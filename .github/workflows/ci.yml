@@ -17,7 +17,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Prepare public test inputs
+      - name: Prepare public E2E Worker sources for pytest
         run: bash .github/scripts/prepare-public-inputs.sh ci
       - uses: actions/setup-node@v4
         with:

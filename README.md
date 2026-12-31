@@ -48,7 +48,6 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 - watch 管理: `workers/src/google_watch.py`
 - 定期ジョブ: `workers/src/jobs.py`
 - 外部疎通確認: `workers/src/health_checks.py`
-- PlantUML図: [リポジトリ全体概要](docs/architecture/plantuml/rendered/00-repository-overview.svg) / [`architecture-catalog.md`](docs/architecture/plantuml/architecture-catalog.md) / [信頼境界図](docs/architecture/plantuml/rendered/01-context-trust.svg)
 
 ## 3. エンドポイント一覧
 
@@ -79,7 +78,7 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 - `POST /admin/external-events/preview?through_year=2025`（2026年は対象外）
   - 外部公開用 Notion DB の整理候補を確認（読み取りのみ）
 - `POST /admin/meeting-migration/{status,check,resume,recover,complete,check-reset,reset}`
-  - [旧定例会の移行](docs/BACKEND.md#旧定例会の移行)専用。通常時は `404`
+  - [旧定例会の移行](#旧定例会の移行)専用。通常時は `404`
 - `GET /admin/migration-status`
   - 設定・状態・最終結果を診断表示
   - `?include_checks=1` で外部接続テストを追加
@@ -92,7 +91,7 @@ Google Calendar webhook と Discord Bot を入口にして、差分同期、通�
 - `GET|POST /jobs/run-all`
   - 同期 + 全ジョブをまとめて実行
 
-`CRON_ENABLE_AUTO_CLEAN=false` のときは、どちらのルートでも cleanup だけをスキップします。終了済み予定の取り込みとページ ID の修復は[単発取り込みの手順](docs/BACKEND.md#終了済みイベントの単発取り込み)を参照してください。
+`CRON_ENABLE_AUTO_CLEAN=false` のときは、どちらのルートでも cleanup だけをスキップします。終了済み予定の取り込みとページ ID の修復は[単発取り込みの手順](#終了済みイベントの単発取り込み)を参照してください。
 
 ## 4. 同期
 
@@ -136,7 +135,7 @@ Google カレンダーから同期する繰り返し予定は、シリーズご�
    ```
 
    成功時は `200` と `{"ok":true,"command":"calendar","command_id":"<Discord コマンド ID>"}` が返ります。
-5. E2E の登録は、GitHub Actions の **E2E Staging** で `deploy-and-register-calendar` を手動実行します。E2E Worker の `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、指定サーバーの `/calendar` を新規登録または更新します。`wrangler.e2e.jsonc` の `vars` にないダッシュボード設定はデプロイ時に保持します。[Discord のサーバー限定コマンド登録](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command)
+5. E2E の登録は、[公開版の試験用 Worker](#11-開発と運用) と対象コードの互換性を確認してから、GitHub Actions の **E2E Staging** で `deploy-and-register-calendar` を手動実行します。E2E Worker の `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を使い、指定サーバーの `/calendar` を新規登録または更新します。`wrangler.e2e.jsonc` の `vars` にないダッシュボード設定はデプロイ時に保持します。[Discord のサーバー限定コマンド登録](https://docs.discord.com/developers/interactions/application-commands#create-guild-application-command)
 
 Discord に端末から直接登録する場合は、実行環境に `DISCORD_TOKEN`、`DISCORD_GUILD_ID`、`DISCORD_APPLICATION_ID` を設定してリポジトリルートで次のコマンドを実行します。
 
@@ -175,7 +174,7 @@ node tools/register_discord_calendar.mjs
 
 前日は開始24時間前を基準に従来の通知窓で判定します。当日は指定時刻から通知窓内の実行で送ります。時刻付き予定は開始時刻以降に送りません。終日予定は当日も対象です。Discord に登録される前に通知窓を過ぎた回には遡って送りません。
 
-**旧定例会がある場合は、新版で通常同期を始める前に[移行手順](docs/BACKEND.md#旧定例会の移行)を確認してください。** 件名だけでは非公開になりません。旧設定を引き継ぐ方法と、[登録・通知を止めて手動で開始する方法](docs/BACKEND.md#登録と通知を止めて手動で開始する場合)があります。通常画面の「初期化」は外部公開・Discord 登録・両通知を ON に戻す操作で、停止には使えません。
+**旧定例会がある場合は、新版で通常同期を始める前に[移行手順](#旧定例会の移行)を確認してください。** 件名だけでは非公開になりません。旧設定を引き継ぐ方法と、[登録・通知を止めて手動で開始する方法](#登録と通知を止めて手動で開始する場合)があります。通常画面の「初期化」は外部公開・Discord 登録・両通知を ON に戻す操作で、停止には使えません。
 
 **設定待ちの定例会を開始するには**
 
@@ -183,15 +182,15 @@ node tools/register_discord_calendar.mjs
 2. 移行終了後、`/event-settings` から開始したいシリーズを選びます。両通知は初期状態で OFF です。必要な通知だけ ON にし、それぞれの宛先とリマインダーの時刻を選びます。ここまででは登録も通知も始まりません。
 3. 開始前の回と通知先を確認し、**「設定を確定して開始」**を押します。両通知を OFF のまま登録だけ始めることもできます。選んだ系列だけ、次の同期から内部 Notion と Discord に登録し、外部には公開しません。削除前と同じ回の作成通知は再投稿しません。
 
-通常系列は原則未設定です。意図的に削除し今後も掲載・通知しない通常系列だけは、[Discord 停止を引き継ぎます](docs/BACKEND.md#通常系列の-discord-停止を引き継ぐ場合)。Google と Notion 内外への掲載は維持します。単発予定の個別設定や過去の全開催回の一括変更はできません。
+通常系列は原則未設定です。意図的に削除し今後も掲載・通知しない通常系列だけは、[Discord 停止を引き継ぎます](#通常系列の-discord-停止を引き継ぐ場合)。Google と Notion 内外への掲載は維持します。単発予定の個別設定や過去の全開催回の一括変更はできません。
 
-Google で選出中の登録済み予定が Discord の一覧から消えても、通常同期では元投稿と保留通知を残します。同じ ID が戻るまでリマインダーを見送り、時間の経過や一覧の欠落だけで再登録しません。移行前から記録がない場合は自動復元できません。[一覧欠落・送信成否不明時の対応](docs/BACKEND.md#一覧欠落と送信成否の確認)を参照してください。
+Google で選出中の登録済み予定が Discord の一覧から消えても、通常同期では元投稿と保留通知を残します。同じ ID が戻るまでリマインダーを見送り、時間の経過や一覧の欠落だけで再登録しません。移行前から記録がない場合は自動復元できません。[一覧欠落・送信成否不明時の対応](#一覧欠落と送信成否の確認)を参照してください。
 
 **初回同期・照合待ちのとき**
 
 - 「初回同期が完了していません」と表示された場合、設定は保存されていません。同期完了後に `/event-settings` を開き直して再設定します。
 - 画面に「照合待ち」と表示された場合や、保存後の同期で `event_settings_binding_pending` が出た場合、設定は保存済みです。Discord との対応が確認できるまで、Google からの反映、Discord からの逆同期、イベント通知、内部 DB の日時変更の反映を保留します。内部公開の予定を識別できない間は公開カレンダーも表示しません。
-- KV の反映を待って次回同期の結果を確認します。解消しない場合は、設定を無効化したり対応表を空にしたりせず、[照合エラーの復旧手順](docs/BACKEND.md#照合エラーの復旧)に従ってください。
+- KV の反映を待って次回同期の結果を確認します。解消しない場合は、設定を無効化したり対応表を空にしたりせず、[照合エラーの復旧手順](#照合エラーの復旧)に従ってください。
 
 ### 4.6 外部公開用 DB の整理候補を確認する
 
@@ -254,7 +253,7 @@ Google で選出中の登録済み予定が Discord の一覧から消えても�
 
 ### 7.2 Google 認証ソース（優先順）
 
-[旧定例会の移行点検](docs/BACKEND.md#移行点検用の-google-認可)は例外です。設定済みのサービスアカウントで予定の読み取り専用認可を取得し、以下の通常同期の優先順は使いません。
+[旧定例会の移行点検](#移行点検用の-google-認可)は例外です。設定済みのサービスアカウントで予定の読み取り専用認可を取得し、以下の通常同期の優先順は使いません。
 
 1. `GOOGLE_API_BEARER_TOKEN`
 2. KV キャッシュ (`google:access_token`, `google:expires_at`) ※ `/admin/google-token` で登録可能
@@ -282,8 +281,8 @@ Google で選出中の登録済み予定が Discord の一覧から消えても�
 - `GOOGLE_RECURRING_NEXT_ONLY`: Google の繰り返し予定をシリーズごとに次の1回ずつ同期する。通常 Worker の設定では有効
 - `EVENT_SETTINGS_ENABLED`: シリーズ設定の管理と適用。通常 Worker で有効。無効にすると保存した公開・通知制限も参照されないため、移行後の一時停止には使わない
 - `EVENT_SETTINGS_ROLE_IDS`: 管理者以外に設定操作を許可する Discord ロール ID（カンマ区切り、いずれか1つで可）。空欄・形式不正なら管理者のみ。変数自体がない場合だけ旧 `EVENT_SETTINGS_ROLE_ID` を参照
-- `MEETING_MIGRATION_START`、`MEETING_MIGRATION_EXPECTED`: [旧定例会の移行](docs/BACKEND.md#旧定例会の移行)時だけ指定する停止開始時刻と棚卸し件数。照合には旧 `REGULAR_MEETING_CHANNEL_ID` も必要
-- `MEETING_MIGRATION_ENDED`: 未選出の通常系列を個別に終了確認した場合だけ指定する[確認値](docs/BACKEND.md#未選出の通常系列を終了確認する場合)。通常時は `MEETING_MIGRATION_*` の3変数すべてを未設定にする（空文字は不可）
+- `MEETING_MIGRATION_START`、`MEETING_MIGRATION_EXPECTED`: [旧定例会の移行](#旧定例会の移行)時だけ指定する停止開始時刻と棚卸し件数。照合には旧 `REGULAR_MEETING_CHANNEL_ID` も必要
+- `MEETING_MIGRATION_ENDED`: 未選出の通常系列を個別に終了確認した場合だけ指定する[確認値](#未選出の通常系列を終了確認する場合)。通常時は `MEETING_MIGRATION_*` の3変数すべてを未設定にする（空文字は不可）
 - `EXTERNAL_EVENT_EXCLUDE_THROUGH_YEAR`: 外部 DB への作成・更新と公開画面から除く最終年。通常 Worker では `2025`。未指定なら制限なし
 - `NOTION_SCHEDULE_REQUESTS_ENABLED` は内部 DB の「日時」から Google 予定の日程変更を受け付ける。初期値は `false`。Discord 同期、KV、Durable Object の排他が必要。繰り返し予定の受付には `GOOGLE_RECURRING_NEXT_ONLY` も必要
 
@@ -405,13 +404,175 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
 - キュー滞留: `sync:google_apply_queue` と `sync:discord_notion_queue` を確認
 - 疎通切り分け: `/admin/migration-status?include_checks=1`
 
-## 11. 開発メモ
+## 11. 開発と運用
 
-- Python package metadata: `pyproject.toml`
-- 開発依存: `ruff`, `pytest`, `pyright`
-- Node.js / npm本体: WSL共通環境へ導入。使用版は`.node-version`と`package.json`で指定し、セットアップは[`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)を参照
-- Wranglerと依存パッケージ: `package.json`, `package-lock.json`
-- 固定 Wrangler の導入と版確認: `npm ci`、`npm run wrangler -- --version`
-- ローカルテスト: [`docs/TESTING.md`](docs/TESTING.md)
-- リリース補助: `.release-please-config.json`
-- Git/Fork/Upstream/Release運用: [`docs/fork-upstream-workflow.md`](docs/fork-upstream-workflow.md)
+GitHub Actions、PR テンプレート、Release Please と [公開リリース履歴](CHANGELOG.md) はこのリポジトリで管理します。Python の開発依存は `pyproject.toml`、Node.js と npm の指定は `.node-version` と `package.json`、固定版 Wrangler を含む依存は `package-lock.json` にあります。`npm ci` で導入し、`npm run wrangler -- --version` で版を確認します。
+
+公開 CI 用の Python テストはこのリポジトリの `tests/` で管理し、実装と同じ PR で更新します。追加の開発用テスト、E2E 用 Worker、ブラウザーテスト、設計図と開発文書は別の開発リポジトリで管理します。本番 Worker の実行に開発リポジトリは不要です。
+
+- **公開 CI**：対象リビジョンの `tests/` をそのまま使い、テストが参照する `workers/src/e2e/` だけを[準備スクリプト](.github/scripts/prepare-public-inputs.sh)で公開済みの `v0.14.1` の固定 SHA から展開します。手動 E2E の事前検査も同じ `tests/` を使い、Node テストは固定版から展開します。試験用 Worker と PlantUML の入力も固定版です。外部 PR に非公開ファイルや取得用 Secret を渡しません。
+- **開発版のテスト**：開発リポジトリの README に従い、レビュー済みの対象コミットを一時ディレクトリで組み合わせ、`ruff check .`、`pyright`、`pytest -q` を実行します。非公開側の変更は公開 CI に自動反映されません。
+
+### 公開版のローカル検査
+
+履歴の揃った使い捨ての checkout で、対象コミットを選んでから実行します。非公開の開発リポジトリは不要です。CI と同じ Python 3.12 と `.node-version` の Node.js を使います。
+
+```bash
+bash .github/scripts/prepare-public-inputs.sh ci
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]' -r workers/requirements.txt
+ruff check .
+pyright
+pytest -q
+```
+
+Node の契約テストも行う場合は、別の新しい checkout で `ci` の代わりに `validation` を指定し、上記に加えて `npm ci`、`npm run test:mcp`、`node --test tools/run_cron_e2e.test.mjs tools/register_discord_calendar.test.mjs` を実行します。展開先に既存ファイルがあると準備は停止します。
+
+**復元したファイルはコミットせず、この checkout から本番にデプロイしないでください。** 公開入力に互換性がない場合は手動 E2E を実行せず、公開可能な後継版をレビューして固定 SHA を更新します。
+
+### 本番承認手順
+
+正式タグ・コミット、対象アカウントと Worker、設定・Secret・KV・Durable Object・Cron の変更と保持範囲、検証結果と未解決事項、実行コマンドと切り戻し方針を提示し、明示承認後に限り反映します。版のアップロード・通信切替・切り戻しも対象です。対象や範囲が変われば再承認を得ます。反映後は稼働版と対象 SHA を照合します。データ変更には別途承認が必要です。
+
+## 12. 移行と復旧
+
+### 旧定例会の移行
+
+件名で公開・通知を制限していた版から、シリーズ設定に移すときだけ使う。新しい版で先に同期すると、未設定の回が外部公開され、旧専用先の未送信通知が破棄され得る。Cron の停止だけでは手動同期や Webhook の Alarm は止まらない。
+
+停止前に次のどちらかを選ぶ。**同じ移行で併用しない。**
+
+- [登録と通知を止めて手動で開始](#登録と通知を止めて手動で開始する場合)：照合した開催前の Discord 予定を削除し、旧定例会と未選出の全系列を設定待ちにする。既存の Notion ページと投稿は残す。
+- [旧設定を引き継いで再開](#停止から再開まで)：Discord 予定を残し、旧専用先への通知を維持する。未選出は終了を確認できた通常系列に限る。
+
+#### 停止前の確認
+
+- 旧版で Google・Discord のキュー、snapshot 内の保留操作、Notion の日時変更通知を消化する。全系列を棚卸しし、選出回・件名・対応する Discord 予定と作成投稿、内部 DB の日時と基準値、通常系列の外部ページを確認する。選出なし・未分類・旧専用先を使う単発・外部 DB に残る「定例会」があれば、先に個別の対応を決める。将来分の抽出件数を全系列数の代わりにしない。
+- 全系列が `GOOGLE_APPLY_MAX_EVENTS_PER_RUN` 以内であること、同期ロックの有効時間とリクエスト上限内で全件照合できることを確認する。内部対応表の過去ページも通知印の読み取り対象。実際の Cron、watch の期限、Webhook の滞留、各 DB の共有範囲、専用先の閲覧・投稿・履歴参照・リアクション権限を確認する。移行中は予定や元投稿の編集、別経路の書き込みを避ける。
+- 未送信の前日通知窓をまたがず、窓の開始まで10分を超える余裕を取る。デプロイ・切り戻しは[本番承認手順](#本番承認手順)、Discord 登録・設定保存やデータ修復はそれぞれの承認後に行う。
+
+#### 移行点検用の Google 認可
+
+Worker に設定済みの対象カレンダー専用サービスアカウント（`GOOGLE_SERVICE_ACCOUNT_JSON` または `GOOGLE_SERVICE_ACCOUNT_JSON_B64`）と Web Crypto で署名できる PKCS#8 鍵が必要。点検・操作時の再点検と旧設定の初回引き継ぎでは `calendar.events.readonly` だけを要求する。`status` は Google を呼ばない。通常同期やローカル診断の認証とは別の経路である。
+
+- `check-reset` と `reset` は別々のリクエスト。各リクエストで OAuth 交換は最大1回とし、選出回の個別照合、差分取得、全系列の再選出、該当時の終了確認に同じ認可を使う。直接指定の Bearer、KV の認証キャッシュ、外部ブローカーは使わない。
+- 署名・交換・照会の失敗、応答の不整合、認可の利用期限切れでは再取得せず停止する。`reset` 着手後は一部だけ反映済みの可能性があるため、再送しない。読み取り専用なのは Google へのアクセスであり、`reset` は Discord 予定の削除と DO・KV への保存を伴う。
+
+#### 通常系列の Discord 停止を引き継ぐ場合
+
+運用者が選出中の通常予定を意図的に Discord から削除し、**次回以降も同じ系列を掲載・通知しない**と確認した場合だけの例外。`hold` 中に `/event-settings` でその系列の「Discord停止」→「削除して停止」を確定する。外部公開・通知先など、ほかの項目は既定のままにする。個別の通知設定が ON でも、Discord 登録 OFF の間は作成・日程変更通知もリマインダーも送らない。
+
+- 旧台帳と snapshot に件名がなければ「(タイトルなし)」と表示される。事前に確認した系列・選出日時と照合し、対象を一意に識別できなければ操作しない。一覧の欠落や個別取得の `404` だけで削除の意図を推定しない。
+- 旧対応表と設定に同じ Discord 予定 ID があり、snapshot と一覧にはなく、個別取得が `404` の場合に限り、予定と元投稿の照合に代えて不在を確認する。検索用の Google 開催回 ID や Discord の ID 形式に合わない値は照会前に拒否する。Google の選出回、Notion 内外の所属・件名・リンク・日時、内部の日時基準と未処理操作の点検は省略しない。旧定例会の疑い、非公開指定、照合待ち、取得失敗や不一致があれば止める。未選出系列には適用しない。
+- 初回は予定を復元・再削除せず、Google と Notion 内外を維持する。再開、初回、復旧、終了の点検でも旧 ID の不在を再確認する。`running` のポーリングで旧 ID が再出現したら逆同期前に停止する。通常の変更反映で Notion の「メッセージID」が検索用の Google 開催回 ID に変わっても、旧 Discord ID は逆同期・通知の抑止用に残す。旧回の変更なしで次回に進むと、旧回の対応表と Notion のリンクはそのまま残る。Discord の停止と Google での取消は別で、Google で選出回を取り消した場合は従来どおり Notion 内外の該当ページをアーカイブする。
+
+#### 未選出の通常系列を終了確認する場合
+
+旧設定を引き継ぐ経路では、未選出は原則として移行を止める。例外は、運用者が Google の親と開催回を調べ、**旧定例会でない、既に終了した通常系列**と個別に確認できた場合だけ。件名、次回検索の0件、翌日への再確認時刻の更新、親の `404` は終了の根拠にならない。
+
+- 台帳は `selected_id` と `content_hash` が空文字、`schedule` が `null`、反映待ちなし。対象にシリーズ設定を作らない。終了系列も `MEETING_MIGRATION_EXPECTED` の全系列数と処理上限に含める。
+- 未選出がある場合は全件を確認し、停止版に `MEETING_MIGRATION_ENDED` を指定する。未選出がなければ指定しない。一部の系列だけの指定や、Calendar・Guild・系列 ID・iCalUID が異なる確認値では進めない。
+- 次の関数は `settings_scope` と `digest` の JSON 形式を再現する。`reviewed` は確認済みの `(系列 ID, iCalUID)` の組だけを渡す。非公開の環境で計算し、実値をコード、コマンド履歴、ログに残さない。
+
+```python
+import hashlib
+import json
+
+
+def ended_review(calendar: str, guild: str, reviewed: list[tuple[str, str]]) -> str:
+    scope = hashlib.sha256(json.dumps([calendar.strip(), guild.strip()]).encode()).hexdigest()
+    data = json.dumps([scope, sorted(reviewed)], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+```
+
+Worker は親を取得し、`instances` を期間指定なし・`showDeleted=true` で最終ページまで照会する（250件ずつ最大4ページ）。親の繰り返し規則は単一の `RRULE` で、日・週・月・年単位、期限切れの `UNTIL` または実数と一致する `COUNT` に限定する。追加指定は `INTERVAL`、`WKST`、序数なしの `BYDAY` のみ。親と全回が通常の `confirmed` で終了済みであること、系列・UID・元日時・初回・重複の有無を確認する。取消、将来へ動いた例外回、非公開指定、定例会の疑い、Discord 一覧に残る対応、取得不備や上限超過があれば除外しない。
+
+確認値は照合対象を指定するだけで、操作承認用の `digest` とは異なる。親・全開催回の指紋も承認に含め、再開、初回引き継ぎ、復旧、終了の各点検で再取得する。根拠が変われば以前の承認では進めない。終了系列は選出回の照合からだけ外し、台帳・対応表・過去ページを残す。
+
+#### 登録と通知を止めて手動で開始する場合
+
+1. [停止前の確認](#停止前の確認)と[停止手順の1〜2](#停止から再開まで)を行う。`MEETING_MIGRATION_EXPECTED` の左側は未選出を含む全系列数、右側は**選出中で削除を予定する旧定例会の系列数**（1以上）。`MEETING_MIGRATION_ENDED` は指定しない。`hold` 中に `/event-settings` を登録し、必要なら[通常系列の Discord 停止](#通常系列の-discord-停止を引き継ぐ場合)だけを保存する。定例会と未選出系列には設定を作らない。
+2. 停止開始から180〜3600秒の間に `check-reset` を実行する。同期ロック下の点検のみで、予定・投稿・設定・KV は変更しない。旧版の最終同期、両キュー・snapshot の残件、Google 差分と全系列の再選出、各対応表、Notion 内外と日時基準、Discord 一覧・元投稿を照合する。旧件名だけでは削除しない。旧専用先の Bot 投稿とリンクが一致し、一覧と個別取得の両方で Bot 作成・開催前・外部イベント形式・単一回と確認できた予定だけが対象。Discord 自体の繰り返し予定、未分類の予定、外部 DB の旧定例会行、取得失敗や不一致があれば止める。
+3. `phase=hold`、`action=reset`、`target=closed`、`webhooks=0`、`ended=0` を確認する。`deletions`（`private` と同数）は削除予定数、`waiting` は削除対象と全未選出系列の合計。`selected` は `discord_off` を含む選出数。例えば全3系列で通常停止1・未選出1・旧定例会1なら、`selected=2`、`discord_off=1`、`deletions=1`、`waiting=2`。未選出の終了や正体を推定せず、全件を保留できる場合に限る。**件数だけで対象を決めず、事前に照合した対象と削除範囲について別途承認を得る。**
+4. `check-reset` の `digest` を `X-Migration-Digest` に指定して `reset` を1回だけ実行する。再点検の一致後、DO に `resetting` と停止設定を保存し、削除直前にも個別予定、KV・設定、最終同期時刻、移行記録、Webhook 件数とロックを確認する。点検結果を返す前、着手前、各削除前と完了前には、Google 認可の利用期限、停止時間と前日通知窓までの余裕も再確認する。削除後も判定には点検時の予定を使う。DELETE は `204` のみ受理し、個別取得の `404` と削除後の一覧を照合する。該当の Discord 対応と snapshot を取り除き、選出台帳を保存して `closed` に進む。Google の予定・差分カーソル、Notion ページ・対応表、通知投稿は変更しない。
+5. `closed` は通常運転ではない。`status` と反映結果を確認し、[停止手順の8](#停止から再開まで)に従って移行変数を外す。`resume`・`recover`・`complete` は使わない。**応答喪失・失敗・`resetting` では再実行しない。** 一部の削除だけ成功している可能性がある。停止を維持して現物と KV・DO を照合し、修復や切り戻しは別途承認を得る。版を戻しても削除した Discord 予定は復元されない。
+
+通常運転に戻っても設定待ちの系列は Google の次回選出だけを続ける。取消・旧キューからの反映、内部 Notion の日時の書き戻し、登録・通知は行わない。既存ページは消さず、Notion の共有設定も変えない。別のシリーズ ID で作り直した予定には、この停止設定は自動継承されない。
+
+[手動確定](#45-繰り返し予定の設定)した系列だけ内部 Notion・Discord 登録を開始する。待機中の内部日時編集は持ち込まず、再登録時には Google の日時を使う。同じ開催回の作成通知は再投稿しない。日程変更は旧宛先と一致する場合だけ元投稿に返信し、別の作成通知先への新規投稿は次回から。リマインダーは同じ回の送信記録を引き継ぎ、成否不明なら自動再送しない。
+
+#### 停止から再開まで
+
+1. 通常同期を許す版を間に挟まず、停止開始の Unix epoch 秒を `MEETING_MIGRATION_START`、`全系列数:旧定例会系列数`（両方とも正の整数）を `MEETING_MIGRATION_EXPECTED` に指定した版へ切り替える。旧 `REGULAR_MEETING_CHANNEL_ID` を保持し、通常の作成・リマインダー先とは分ける。`EVENT_SETTINGS_ENABLED`、`GOOGLE_RECURRING_NEXT_ONLY`、`SYNC_DO_LOCK_ENABLED`、`SYNC_ALL_INCLUDE_DISCORD_NOTION` と Discord 同期を有効にする。該当時は終了確認値も同時に指定する。移行変数が1つでも残れば、空文字や不正値でも通常運転に戻らない。途中で開始時刻や設定を書き換えない。
+2. 以下の操作はすべて `POST /admin/meeting-migration/<操作>`、管理用 Bearer 必須、本文不要。`status` の `phase=hold` と `webhooks`（待機件数）を確認する。`GET /admin/migration-status` は別の診断。停止中は手動同期・ジョブ・履歴取り込み・watch 更新・トークン投入・公開 `/calendar` は利用不可。Cron は処理を見送り、認証済み Webhook は DO に保存して Alarm を再予約する。上限128件で新規受付は `503`。満杯になる前に中断方針を決める。
+3. **ここから7までは旧設定を引き継ぐ場合だけ。** `hold` のまま[コマンドを登録](#45-繰り返し予定の設定)し、署名付き `/event-settings` で旧定例会だけに内部公開・Discord 登録 ON・作成と日程変更の通知 ON・前日リマインダー ON を保存し、両通知先を旧専用先にする。通常系列は[Discord 停止を引き継ぐ場合](#通常系列の-discord-停止を引き継ぐ場合)を除き未設定のままにする。旧件名は移行漏れの検出にだけ使い、設定対象は Calendar・Guild・シリーズ ID で識別する。
+4. 停止開始から180〜3600秒の間に `check` を実行する。旧版の最終同期が停止開始後なら進めない。`selected`（選出数）と `ended`（終了確認数）の合計が全系列数に一致することを確認する。`private`（旧定例会数）と `discord_off`（Discord 停止を引き継ぐ通常系列数）は `selected` の内数で、それぞれ棚卸し結果と照合する。`webhooks`、`action=resume`、`target=ready` を確認し、返された `digest` を `X-Migration-Digest` ヘッダーに指定して `resume` する。点検は同期ロックを使うが、予定・投稿・KV を変更しない。操作時にも再点検し、承認時点と異なれば進めない。
+5. `ready` からは設定保存を凍結する。次の全体同期（手動、Cron または Alarm）が初回引き継ぎを行う。Google の差分と再選出、Notion の所属・リンク・日時、Discord の一覧・個別予定・元投稿を照合する。全件取得への切り替え、未反映の単発や選出変更は許さない。**初回は外部予定の作成・更新・削除、逆同期、通知をせず**、KV の選出台帳と差分カーソルだけを引き継ぐ。`resume` 成功やクールダウンによるスキップを引き継ぎ完了とみなさず、`status` で `running` を確認する。
+6. `running` では照合済みの状態から同期・通知・公開画面を再開する。設定保存は凍結したまま、滞留分を消化する。Google・Discord のどちらからの変更でも、未分類の定例会や Notion のリンクと対応表の競合を検出した場合は処理を止める。旧定例会の日程変更は専用先の元投稿への返信に限り、元投稿が消えても通常投稿に切り替えない。Google で次回に切り替わった場合も、次回がなく選出が終わった場合も、Discord に未完了の旧回が残れば、変更通知・リマインダーを送る前に処理を止める。移行中のリマインダーは開催予定の回だけを対象にする。
+7. 外部掲載の有無、両通知先と返信先、残件を再確認する。`check` で `webhooks=0`、`action=complete`、`target=closed` を確認し、新しいダイジェストを指定して `complete` する。Webhook が空でも未取得の変更があり得るので、両操作で Google の差分と全系列の選出回を再照合する。差分取得に失敗した場合や、未反映の単発・選出回の切り替わりがあれば終了しない。
+8. `closed` では再び同期・公開画面を停止し、設定も凍結したままにする。Webhook キューは別 DO なので、最終確認後にも新着はあり得る。`status` を再確認し、承認を受けた版で `MEETING_MIGRATION_START`、`MEETING_MIGRATION_EXPECTED` と、指定した場合は `MEETING_MIGRATION_ENDED` を**削除**する。`--keep-vars` で残らないことを照合し、保存したシリーズ設定と既存のバインディングを維持する。通常版で移行管理の7入口が `404`、同期・公開範囲・通知・新着分の消化が正常であることを確認する。
+
+#### 中断時の判断
+
+以下の復旧操作は旧設定の引き継ぎ専用。[設定待ちへの初期化](#登録と通知を止めて手動で開始する場合)には使わない。
+
+- タイムアウトや応答喪失では再実行の前に `status` を確認する。`409` は競合や照合不一致、`503` は確認不能や停止中など。ロックや KV 伝播を待ち、`hold` なら原因を解消して再点検する。`ready` なら `resume` を重ねず、初回全体同期の条件を確認する。
+- ロック解放後、初回の `busy` で旧状態が一致すれば `check` は `action=recover`、`target=ready` を返す。`saving` で当初の保存計画を再現できれば `target=running` を返す。確認後、`X-Migration-Digest` にそのダイジェストを指定して `recover` する。後者は同じ台帳・カーソルの不足分だけを補う。
+- 運転再開後の `busy`、送信成否不明、保存計画や現物の不一致、通知窓・容量・時間の不足は自動復旧しない。投稿履歴、予定、残件と状態を照合し、修復・切り戻しの対象を限定して再承認を得る。KV・DO の消去、移行変数の除去、設定無効化や強制再送で解除しない。Worker の版を戻しても外部データ・投稿・KV・DO は元に戻らない。
+
+#### 一覧欠落と送信成否の確認
+
+- **移行前・移行中**：[意図的な停止を確認した通常系列](#通常系列の-discord-停止を引き継ぐ場合)以外は、選出回の Discord 予定や元投稿が記録にない場合は引き継がない。`meeting_binding_missing` は対応 ID または snapshot の不足であり、実予定の削除を意味しない。`running` の同期で選出回が一覧から消えた場合は `503`・`busy` となり、snapshot を進めない。Google・Notion への先行反映の有無も調べる。
+- **通常運転**：`missing_selected` が続く場合は、Google の選出回と対応表、Discord の一覧・個別予定の Guild・ID・日時、Bot の作成投稿と予定リンク、Notion 両 DB の所属・対応・公開範囲を突き合わせる。同期での一覧復帰を待ち、欠落や更新時の `404` だけで再作成しない。既に失った snapshot や元投稿 ID を推測で補わない。
+- **移行完了後の旧定例会**：設定と DO の保護記録を維持する。日程変更は同じ宛先の元投稿への返信だけとし、返信不能なら通常投稿に替えない。新しい回の登録は Discord の個別取得で ID・Guild・予定内容を確認する。登録の成否が不明なら `meeting_registration_pending` で設定取得も止め、未照合の予定を通常予定として処理しない。
+- **送信成否不明**：投稿やリマインダーの着手後に応答や保存結果を確認できなければ、自動再送を期待しない。専用先の投稿履歴・元投稿への返信・リアクション、DO の着手記録、両キュー・snapshot・通知済みキャッシュを確認する。未達の場合も、再送・修復は範囲を決めて別途承認を得る。`recover` は初回引き継ぎ専用であり、送信保留の解除には使えない。
+- **終了系列の再開**：`google_recurring_review_required` が出たら、親と開催回の同一性、単発化・系列分割、反映キューの残件を確認する。同じ終了系列に次回が生じた場合は、通常運転で `/event-settings` から公開・登録・通知設定を明示してから再同期する。別系列や単発への設定の自動継承はしない。
+
+#### 照合エラーの復旧
+
+1. `event_settings_binding_pending` が設定操作で返った場合、選出台帳の `apply_pending` または反映キューに初回反映の残件がある。設定は未保存。同期完了後に `/event-settings` を開き直す。同期側で `google_recurring_queue_pending` が出た場合は、台帳に残件があるのに、同じ選出回がキューにも今回の取得結果にもない。キューを上書きせず Google 反映とカーソル更新を保留するので、KV の反映後に再確認する。長引く場合は `sync:google_apply_queue` の対象 ID と台帳を照合する。
+2. 設定画面に「照合待ち」と表示された場合や、保存後の同期で同じエラーが出た場合は、設定を保存済みなので KV の反映を待つ。対応表の欠落・空・別の開催回だけの記録は未登録の証明にならない。対象 ID が読めるまで Google 反映とカーソル更新、内部 Notion の日時変更、Discord 逆同期とイベント通知を保留する。リマインダーは通常予定を含めて送信しない。内部公開の回を識別できなければ、公開カレンダーも Notion の照会前に停止する。
+3. 長引く場合や `event_settings_registry_invalid` の場合は、対象 Calendar・Guild、`sync:google_recurring` の選出 ID、`map:gcal_discord` の対応と重複、DO の紐付けを確認する。実際の Discord 予定と両 Notion ページの所属・ID を照合し、矛盾があれば復旧対象を特定して承認を得る。編集可能な `メッセージID` だけで対応を推測しない。`event_settings_unavailable` なら KV・DO のバインディング、同期ロックと次回選出の有効化、読み取り障害を確認する。
+4. 正しい対応の復旧後、次の全体同期で `google_apply`・`discord_notion`・有効な場合の `notion_schedule` の成功と残件を確認する。対象の Discord 予定数、外部掲載の有無、通知先を照合する。設定の再保存や初期化、KV・DO の消去で保留を解除しない。
+
+### 終了済みイベントの単発取り込み
+
+**移行中、または設定待ちの系列がある環境では独立 CLI を使わない。** CLI は Worker の KV・DO を参照せず、設定待ちを自動除外できない。通常運転時の Worker 管理 API は設定待ちの系列・開催回・旧 Discord ID・系列 UID を照合して取り込み対象から除き、設定を取得できなければ停止する。
+
+リポジトリルートで `tools.backfill_event_history` を手動実行します。`GOOGLE_API_BEARER_TOKEN`、`GOOGLE_CALENDAR_ID`、`NOTION_TOKEN`、`NOTION_EVENT_INTERNAL_ID` は実行プロセスの環境変数から渡します。通常の自動アーカイブが稼働している環境では、取り込み前に `CRON_ENABLE_AUTO_CLEAN=false` を反映します。
+
+2026年11月を対象にする場合のプレビューは次のとおりです。期間の開始日を含み、終了日を除きます。
+
+```bash
+.venv/bin/python -m tools.backfill_event_history --start-date 2026-11-01 --end-date 2026-12-01
+```
+
+Google カレンダーの終了済み予定を Notion の内部イベント DB に追加します。イベント名の前後の空白を除き、日本時間の開始日と合わせて照合します。アーカイブ済みやゴミ箱内のページも照合に使い、同名・同日のページが見つかった予定は登録を省略します。Google の繰り返し予定は開催回ごとに照合します。
+
+プレビューには `create`（新規登録）、`existing`（登録済み）、`archived`（アーカイブ済み）、`conflict`（要確認）が表示されます。ゴミ箱内の照合範囲は Notion 検索で取得できるページに依存します。 [Notion の検索仕様](https://developers.notion.com/reference/search-optimizations-and-limitations)
+
+Google の取得結果に ID だけのキャンセルがあっても、同じ ID の予定は対象外です。取得できない削除履歴までは判定できません。CLI、管理 API ともにアーカイブ済みのページを復元しません。
+
+CLI では、同名・同日に有効なページが1件だけあり、Google イベント ID が一致し、`ページID` が空欄で編集時刻を確認できる場合、`repair`（自ページ ID の補完）も表示します。別の ID が入っていれば `conflict`（`page_id_mismatch`）として上書きしません。
+
+同じ引数に `--apply-digest` とプレビューの `apply_digest` を追加すると、再照合して新規登録と補完を実行します。作成・補完後は所属先、表示状態、照合キー、Google イベント ID、自ページ ID を読み戻します。確認できた作成件数を `created`、補完があればその件数を `repaired` に返します。作成後の書き戻しに失敗した場合は、再度プレビューして `repair` を確認し、新しいダイジェストで空欄だけを補完します。
+
+#### Worker の管理 API から実行する場合
+
+`POST /admin/history-backfill` は Worker に設定済みの Google Calendar と Notion の認証を使います。既定では無効です。有効にする場合は、取り込み専用のランダムな Bearer トークンを作り、SHA-256 の16進表記を `HISTORY_BACKFILL_AUTH_SHA256`、最大1時間先の有効期限を UTC の Unix epoch 秒で `HISTORY_BACKFILL_EXPIRES_AT` に設定します。リクエストの `Authorization` ヘッダーにトークンを渡します。
+
+Worker から実行する場合は、ゴミ箱検索に出ないページも既存の同期対応表に記録された ID から照合できます。管理 API は新規登録専用で、既存ページの `ページID` は補完しません。
+
+本文は JSON で指定します。`start_date` は日本時間の開始日を含み、`end_date` は終了日を除きます。どちらも `YYYY-MM-DD` 形式です。
+
+```json
+{
+  "start_date": "2026-11-01",
+  "end_date": "2026-12-01"
+}
+```
+
+`apply_digest` を省略すると、予定データを書き込まずにプレビューを返します。プレビューの結果を確認し、同じ本文に返された `apply_digest` を加えると再照合して新規登録を実行します。適用には `CRON_ENABLE_AUTO_CLEAN=false` と既存の `SYNC_COORDINATOR` の同期ロックが必要です。1回の適用で最大5件を作成し、`created` に作成件数、`remaining` に残件数を返します。残件の処理や途中エラーからの再開には、新しいプレビューで現状を照合します。適用前に現行版でも自動アーカイブが停止していることを確認し、取り込み中の手動クリーンアップは避けてください。
+
+本番の通常通信を維持する運用では、現行版を100%、取り込み用の版を0%とするデプロイを作成します。通常の Worker URL へのリクエストに `Cloudflare-Workers-Version-Overrides` ヘッダーを付け、`ie-event-bot="<取り込み用の Version ID>"` を指定します。`HISTORY_BACKFILL_VERSION` を Version Metadata バインディングに設定した場合は、応答の `x-ie-backfill-version` ヘッダーで取り込み用の Version ID を照合します。実行後は現行版のみのデプロイに戻し、取り込み用の版を選択できなくします。アップロードと通信構成の変更は事前承認を受けてから実行します。 [Cloudflare のバージョン指定](https://developers.cloudflare.com/workers/versions-and-deployments/version-overrides/) · [本番デプロイの承認手順](#本番承認手順)

@@ -99,7 +99,13 @@ async def dispatch_notification(env, item):
     if item["run_id"]:
         if str(getattr(env, "E2E_WATCH_SHARED_ENABLED", "false")).lower() != "true":
             return Response("", status=503)
-        from e2e.e2e_watch_shared_probe import callback
+        try:
+            from e2e.e2e_watch_shared_probe import callback
+        except ModuleNotFoundError as exc:
+            if exc.name != "e2e":
+                raise
+            # 本番では所有通知を通常同期に流さず、回収まで残す。
+            return Response("", status=503)
         response = await callback(env, StateStore(env), request, deferred=True,
                                   expected_run=item["run_id"], expected_step=item["step"])
         # 回収済み・旧stepの通知を通常経路へ流さない。

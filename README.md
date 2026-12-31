@@ -408,9 +408,9 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
 
 GitHub Actions、PR テンプレート、Release Please と [公開リリース履歴](CHANGELOG.md) はこのリポジトリで管理します。Python の開発依存は `pyproject.toml`、Node.js と npm の指定は `.node-version` と `package.json`、固定版 Wrangler を含む依存は `package-lock.json` にあります。`npm ci` で導入し、`npm run wrangler -- --version` で版を確認します。
 
-単体テスト、E2E 用 Worker、ブラウザーテスト、設計図と開発文書は別の開発リポジトリで管理します。本番 Worker の実行に開発リポジトリは不要です。
+公開 CI 用の Python テストはこのリポジトリの `tests/` で管理し、実装と同じ PR で更新します。追加の開発用テスト、E2E 用 Worker、ブラウザーテスト、設計図と開発文書は別の開発リポジトリで管理します。本番 Worker の実行に開発リポジトリは不要です。
 
-- **公開 CI**：対象リビジョンのコードと設定に、[準備スクリプト](.github/scripts/prepare-public-inputs.sh) が公開済みの `v0.14.1` から固定 SHA で試験用ファイルだけを展開します。外部 PR に非公開ファイルや取得用 Secret を渡しません。手動 E2E の試験用 Worker と PlantUML の入力もこの公開版です。図は当時の設計を表します。
+- **公開 CI**：対象リビジョンの `tests/` をそのまま使い、テストが参照する `workers/src/e2e/` だけを[準備スクリプト](.github/scripts/prepare-public-inputs.sh)で公開済みの `v0.14.1` の固定 SHA から展開します。手動 E2E の事前検査も同じ `tests/` を使い、Node テストは固定版から展開します。試験用 Worker と PlantUML の入力も固定版です。外部 PR に非公開ファイルや取得用 Secret を渡しません。
 - **開発版のテスト**：開発リポジトリの README に従い、レビュー済みの対象コミットを一時ディレクトリで組み合わせ、`ruff check .`、`pyright`、`pytest -q` を実行します。非公開側の変更は公開 CI に自動反映されません。
 
 ### 公開版のローカル検査

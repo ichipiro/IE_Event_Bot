@@ -354,6 +354,14 @@ async def check_batch(
     applied = google._read_applied(await state.get_json("sync:google_applied"), scope)
     rules = await state.get_series_rules()
     idle = set()
+    for sid, rule in rules.items():
+        if not rule.setup_pending:
+            continue
+        entry = current[sid]
+        if (entry["selected_id"] or entry["ical_uid"] != previous[sid]["ical_uid"]
+                or entry.get("projection") != [False, False, rule.projection_revision]):
+            raise MigrationBlocked("meeting_selection_changed")
+        idle.add(sid)
     for sid, rule in (waiting or {}).items():
         entry = current[sid]
         if entry["selected_id"] != rule.google_id or entry["ical_uid"] != previous[sid]["ical_uid"]:
@@ -383,10 +391,42 @@ async def check_batch(
     return selected
 
 
+async def deferred_parent_proof(state, inspection: GoogleInspection, sid: str) -> str:
+    """終了は推定せず、保留を指定された親の同一性と版だけを固定する。"""
+    registry = await state.get_json(RECURRING_STATE_KEY)
+    row = registry["series"][sid]
+    response = await inspection.fetch(f"{inspection.events_url}/{quote(sid, safe='')}", {
+        "method": "GET", "headers": {"Authorization": f"Bearer {inspection.token}", "Accept": "application/json"},
+    })
+    if int(response.status) != 200:
+        raise MigrationBlocked("meeting_google_unavailable")
+    parent = json.loads(await response.text())
+    title = parent.get("summary")
+    recurrence = parent.get("recurrence")
+    private = parent.get("extendedProperties", {}).get("private", {})
+    if (parent.get("id") != sid or parent.get("iCalUID") != row["ical_uid"] or parent.get("status") != "confirmed"
+            or "recurringEventId" in parent or "originalStartTime" in parent or parent.get("eventType", "default") != "default"
+            or not isinstance(title, str) or "定例会" not in title
+            or not isinstance(parent.get("etag"), str) or not parent["etag"].strip()
+            or not isinstance(recurrence, list) or not all(isinstance(line, str) and line.strip() for line in recurrence)
+            or not any(line.startswith("RRULE:") and line[6:].strip() for line in recurrence)
+            or not isinstance(private, dict) or "ie_origin" in private or "ie_discord_event_id" in private):
+        raise MigrationBlocked("meeting_google_mismatch")
+    return digest(parent)
+
+
 def _ended_candidates(env, series: dict, rules: dict, projected: bool) -> list[str]:
     """未選出は原則停止。通常系列と個別確認した集合だけを現物照合へ進める。"""
     candidates = []
     for sid, row in series.items():
+        if sid in rules and rules[sid].setup_pending:
+            if (row["selected_id"] or row["content_hash"] or row.get("schedule", {}) is not None or "ended_proof" in row
+                    or not sid.strip() or not row["ical_uid"].strip() or ("projection" in row) != projected
+                    or (projected and row["projection"] != [False, False, rules[sid].projection_revision])
+                    or len({entry["ical_uid"] for entry in series.values()}) != len(series)
+                    or any(entry["selected_id"] == sid for entry in series.values())):
+                raise MigrationBlocked("meeting_unclassified_series")
+            continue
         if ("projection" in row) != projected or ("ended_proof" in row) != (projected and not row["selected_id"]):
             raise MigrationBlocked("meeting_unclassified_series")
         if row["selected_id"]:
@@ -518,15 +558,18 @@ async def inspect_legacy(
     if not channel or channel in (env.EVENT_CREATE_CHANNEL_ID, env.REMINDER_CHANNEL_ID):
         raise MigrationBlocked("meeting_channel_invalid")
     selected = {}
-    private = {sid for sid, rule in rules.items() if not rule.options.public}
+    deferred = {sid for sid, rule in rules.items() if rule.setup_pending}
+    if deferred & mapping.keys():
+        raise MigrationBlocked("meeting_discord_mismatch")
+    private = {sid for sid, rule in rules.items() if not rule.options.public} - deferred
     if waiting is not None:
         waiting.update(_plan_waiting(env, series, rules, mapping, snapshot, notices, cache))
         private.update(sid for sid, rule in waiting.items() if rule.google_id)
-    stopped = {sid for sid, rule in rules.items() if not rule.options.discord}
+    stopped = {sid for sid, rule in rules.items() if not rule.options.discord} - deferred
     if not rules.keys() <= series.keys():
         raise MigrationBlocked("meeting_unclassified_series")
     for sid, entry in series.items():
-        if sid in candidates or (waiting is not None and not entry["selected_id"]):
+        if sid in candidates or sid in deferred or (waiting is not None and not entry["selected_id"]):
             continue
         binding = selected_binding(entry, mapping)
         did = binding["discord_id"]
@@ -570,7 +613,7 @@ async def inspect_legacy(
             raise MigrationBlocked("meeting_end_changed")
         ended[sid] = (proof, title)
     for sid, entry in series.items():
-        if sid in ended or (waiting is not None and not entry["selected_id"]):
+        if sid in ended or sid in deferred or (waiting is not None and not entry["selected_id"]):
             continue
         gid = entry["selected_id"]
         event = await read_google_schedule_event(env, inspection.token, gid, sid, fetch_impl=inspection.fetch)

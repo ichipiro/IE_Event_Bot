@@ -24,8 +24,8 @@ from google_recurring import RECURRING_STATE_KEY
 from jobs import _run_reminder_events
 from meeting_migration_check import (
     MigrationBlocked, _check_page, _check_window, check_batch, check_discord, check_discord_absence, check_external_titles,
-    check_notion, check_origin, check_poll, check_projection, check_reset_target, check_reverse_links, digest, inspect_legacy,
-    queue_size, read_discord_event, verify_discord,
+    check_notion, check_origin, check_poll, check_projection, check_reset_target, check_reverse_links, deferred_parent_proof,
+    digest, inspect_legacy, queue_size, read_discord_event, verify_discord,
 )
 from notion_schedule_store import schedule_baseline_key, schedule_notice_key
 from state import StateStore, _bool_env, _json_text
@@ -58,7 +58,7 @@ def _absent(value) -> bool:
 def enabled(env) -> bool:
     # 設定の一部だけが残った場合、空文字、書式不正を通常運転への指示とはみなさない。
     return any(not _absent(getattr(env, key, None)) for key in (
-        "MEETING_MIGRATION_START", "MEETING_MIGRATION_EXPECTED", "MEETING_MIGRATION_ENDED",
+        "MEETING_MIGRATION_START", "MEETING_MIGRATION_EXPECTED", "MEETING_MIGRATION_ENDED", "MEETING_MIGRATION_DEFER",
     ))
 
 
@@ -97,7 +97,27 @@ def _config(env) -> str:
         if not isinstance(review, str) or not _HASH.fullmatch(review):
             raise MigrationBlocked("meeting_config_invalid")
         fields.append(review)
+    deferred = getattr(env, "MEETING_MIGRATION_DEFER", None)
+    if not _absent(deferred):
+        if not isinstance(deferred, str) or not _HASH.fullmatch(deferred):
+            raise MigrationBlocked("meeting_config_invalid")
+        fields.extend(("defer", deferred))
     return digest([session(env), settings_scope(env), discord_ids, fields, projection])
+
+
+def _matches_defer(env, sid: str, uid_hash: str) -> bool:
+    return digest(["defer", settings_scope(env), sid, uid_hash]) == env.MEETING_MIGRATION_DEFER
+
+
+async def _arm_deferred(env, storage, payload: dict) -> None:
+    key = f"event-settings:{settings_scope(env)}"
+    data = json.loads(await storage.get(key))
+    sid, uid_hash = payload["deferred"]
+    if (not _matches_defer(env, sid, uid_hash) or sid in data
+            or decode_rules(data) != decode_rules(payload["previous_rules"])):
+        raise MigrationBlocked("meeting_settings_mismatch")
+    data[sid] = asdict(SeriesRule.deferred(uid_hash))
+    await storage.put(key, _json_text(data))
 
 
 async def settings_frozen(env, storage) -> bool:
@@ -174,12 +194,23 @@ async def coordinator(env, storage, payload: dict, lock: dict) -> tuple[dict, in
         return {"ok": False}, 409
     if not _permitted(marker, payload):
         return {"ok": False}, 409
+    proof = marker.get("deferred_proof")
     marker = {"phase": _NEXT_PHASE[action], "config": config, "digest": fingerprint, "owner": owner}
+    if not _absent(getattr(env, "MEETING_MIGRATION_DEFER", None)):
+        if action == "arm":
+            proof = payload.get("deferred_proof")
+        if (action in ("reset", "finish_reset") or not isinstance(proof, str) or not _HASH.fullmatch(proof)
+                or proof != payload.get("deferred_proof")):
+            return {"ok": False}, 409
+        marker["deferred_proof"] = proof
     if action == "begin":
         marker["initial"] = phase == "ready"
     if action == "prepare":
         marker.update({name: payload[name] for name in ("previous", "partial", "cursor")})
     _validate_marker(marker, config)
+    if action == "arm" and proof:
+        # 設定保存後に中断しても、既存設定のある hold からは再承認できない。
+        await _arm_deferred(env, storage, payload)
     if action == "reset":
         settings_key = f"event-settings:{settings_scope(env)}"
         old = await storage.get(settings_key)
@@ -206,12 +237,24 @@ async def _transition(state, transition: str, **fields) -> dict:
     if transition == "reset":
         extra = {"previous_rules": {sid: asdict(rule) for sid, rule in (await state.get_series_rules()).items()},
                  "waiting": {sid: asdict(rule) for sid, rule in state.waiting.items()}}
+    if transition == "arm" and state.planned:
+        sid, rule = next(iter(state.planned.items()))
+        if not rule.meeting:
+            raise MigrationBlocked("meeting_settings_mismatch")
+        extra = {"deferred": [sid, rule.meeting.uid_hash],
+                 "previous_rules": {key: asdict(value) for key, value in state._rules.items()}}
     if transition != "read":
+        if state.deferred_proof:
+            fields["deferred_proof"] = state.deferred_proof
         state._check_inspection()
     response = await state._settings_rpc("meeting_migration", config=config, transition=transition, **fields, **extra)
     if transition == "read":
         if response != {"ok": True, "phase": "hold"}:
             _validate_marker(response, config)
+            if not _absent(getattr(state.env, "MEETING_MIGRATION_DEFER", None)):
+                state.deferred_proof = response["deferred_proof"]
+                if not _HASH.fullmatch(state.deferred_proof):
+                    raise MigrationBlocked("meeting_marker_invalid")
     else:
         expected = {key: value for key, value in fields.items() if key != "full"}
         if response != {"ok": True, "phase": _NEXT_PHASE[transition], "config": config, **expected}:
@@ -252,12 +295,15 @@ class MigrationState(StateStore):
         self._last_sync = 0.0
         self._first_reminder: float | None = None
         self._inspection: GoogleInspection | None = None
+        self._inspection_projected = False
         self._reselected: dict | None = None
         self._ended: dict[str, tuple[str, str]] = {}
         self.initial = False
         self.waiting: dict[str, SeriesRule] = {}
+        self.planned: dict[str, SeriesRule] = {}
+        self.deferred_proof = ""
 
-    async def load(self) -> None:
+    async def load(self, *, arming: bool = False) -> None:
         for key in _KEYS:
             text = await super()._kv_text(key)
             if key == "reminder_cache" and text is None:
@@ -272,6 +318,24 @@ class MigrationState(StateStore):
                 raise MigrationBlocked("meeting_state_invalid")
             self._values[key] = text
         self._rules = await super().get_series_rules()
+        pending = {sid: rule for sid, rule in self._rules.items() if rule.setup_pending}
+        expected = {}
+        if not _absent(getattr(self.env, "MEETING_MIGRATION_DEFER", None)):
+            registry = await self.get_json(RECURRING_STATE_KEY)
+            if not isinstance(registry, dict):
+                raise MigrationBlocked("meeting_state_invalid")
+            for sid, row in registry["series"].items():
+                uid_hash = digest(row["ical_uid"])
+                if _matches_defer(self.env, sid, uid_hash):
+                    expected[sid] = SeriesRule.deferred(uid_hash)
+            if len(expected) != 1:
+                raise MigrationBlocked("meeting_unclassified_series")
+        if arming:
+            if expected.keys() & self._rules.keys() or pending:
+                raise MigrationBlocked("meeting_settings_mismatch")
+            self.planned = expected
+        elif pending != expected:
+            raise MigrationBlocked("meeting_settings_mismatch")
         await self._load_pages()
 
     async def _load_pages(self) -> None:
@@ -289,10 +353,12 @@ class MigrationState(StateStore):
 
     def checkpoint(self, changes: dict | None = None) -> str:
         values = {**self._values, **(changes or {})}
-        return digest([_config(self.env), values, {sid: asdict(rule) for sid, rule in self._rules.items()}])
+        rules = {**self._rules, **self.planned}
+        return digest([_config(self.env), values, {sid: asdict(rule) for sid, rule in rules.items()}])
 
     async def get_series_rules(self) -> dict[str, SeriesRule]:
-        return dict(self._rules)
+        # hold の点検でも保存予定の停止設定で再選出し、verify は保存前の実値と比較する。
+        return {**self._rules, **self.planned}
 
     async def delivery_records(self) -> dict:
         """移行設定を外した後も、確認済みの開催回を初回掲載として再投稿させない。"""
@@ -324,6 +390,8 @@ class MigrationState(StateStore):
         # 通常運転中は点検を伴わない。点検時はロックやキューの照会中にも期限が切れ得る。
         if self._inspection is not None:
             self._inspection.require_valid()
+            if self.deferred_proof and self._first_reminder is not None:
+                _check_window(self.env, self._first_reminder, projected=self._inspection_projected)
 
     async def _check_owner(self) -> None:
         if not self._owner or self._require_owner is None:
@@ -372,10 +440,18 @@ class MigrationState(StateStore):
         last = await self.get_sync_last_epoch()
         if not 0 < last <= time.time() or (not projected and last > int(self.env.MEETING_MIGRATION_START)):
             raise MigrationBlocked("meeting_legacy_sync_active")
+        self._inspection_projected = projected
         waiting = self.waiting if reset else None
         result, self._ended, self._first_reminder, self._inspection = await inspect_legacy(
             self, projected=projected, waiting=waiting,
         )
+        for sid, rule in (await self.get_series_rules()).items():
+            if rule.setup_pending:
+                proof = await deferred_parent_proof(self, self._inspection, sid)
+                if self.deferred_proof and self.deferred_proof != proof:
+                    raise MigrationBlocked("meeting_google_mismatch")
+                self.deferred_proof = proof
+                result["waiting"] = 1
         if not self.initial:
             # Webhook が空でも未取得の変更はあり得る。終了時にも初回と同じ条件で点検する。
             delta = await self._inspect_delta()
@@ -386,6 +462,8 @@ class MigrationState(StateStore):
         if await self.get_sync_last_epoch() != last:
             raise MigrationBlocked("meeting_state_changed")
         self._approved = digest([self.checkpoint(), last, self._ended])
+        if self.deferred_proof:
+            self._approved = digest([self._approved, self.deferred_proof])
         if reset:
             self._last_sync = last
             self._approved = digest([self._approved, self._reselected, {sid: asdict(rule) for sid, rule in self.waiting.items()}])
@@ -503,7 +581,8 @@ class MigrationState(StateStore):
         previous = registry["series"]
         current = delta["recurring_state"]["series"]
         if (current.keys() != previous.keys()
-                or any(row["ical_uid"] != previous[sid]["ical_uid"] for sid, row in current.items())):
+                or any(row["ical_uid"] != previous[sid]["ical_uid"] for sid, row in current.items())
+                or any(rule.setup_pending and current[sid]["selected_id"] for sid, rule in self._rules.items())):
             raise MigrationBlocked("meeting_selection_changed")
         for event in [*delta["items"], *confirmed.values(), *queued]:
             check_origin(event, previous, self._rules)
@@ -618,7 +697,7 @@ async def _inspect_stage(state: MigrationState, record: dict) -> tuple[str, dict
     if phase in ("ready", "closed", "resetting") or (phase == "busy" and not record["initial"]):
         # 通常運転中の失敗は投稿済みか判別できない。移行用の復旧では再実行しない。
         raise MigrationBlocked("meeting_transition_blocked")
-    await state.load()
+    await state.load(arming=phase == "hold")
     current = state.checkpoint()
     if phase == "running":
         if current != record["digest"] or await state.get_sync_last_epoch() < int(state.env.MEETING_MIGRATION_START):
@@ -640,7 +719,8 @@ async def _control_locked(app, operation: str, approved: str, owner: str) -> Res
     state = MigrationState(app.env, owner, app._require_sync_owner)
     record = await _transition(state, "read")
     if operation in ("check-reset", "reset"):
-        if record["phase"] != "hold" or not _absent(getattr(app.env, "MEETING_MIGRATION_ENDED", None)):
+        if record["phase"] != "hold" or any(not _absent(getattr(app.env, key, None)) for key in (
+                "MEETING_MIGRATION_ENDED", "MEETING_MIGRATION_DEFER")):
             raise MigrationBlocked("meeting_transition_blocked")
         await state.load()
         transition = required = "reset"

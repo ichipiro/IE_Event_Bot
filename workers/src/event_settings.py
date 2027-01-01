@@ -85,6 +85,12 @@ class SeriesRule:
     retired: tuple[tuple[str, str], ...] = ()
     setup_pending: bool = False
 
+    @classmethod
+    def deferred(cls, uid_hash: str) -> "SeriesRule":
+        return cls(options=EventOptions(public=False, discord=False, creation=False, reminder=False),
+                   revision=1, projection_revision=1, notice_revision=1, setup_pending=True,
+                   meeting=MeetingDelivery(uid_hash=uid_hash))
+
     def bind(self, google_id: str, discord_id: str, all_day: bool, *, migrating: bool) -> "SeriesRule":
         if self.setup_pending:
             raise SettingsError("meeting_setup_pending")
@@ -204,11 +210,17 @@ async def protect_meetings(storage, scope: str, records: dict) -> None:
     key = f"event-settings:{scope}"
     data = json.loads(await storage.get(key))
     rules = decode_rules(data)
-    if records.keys() != rules.keys() or not any(not rule.options.public for rule in rules.values()):
+    if records.keys() != rules.keys() or not any(not rule.options.public and not rule.setup_pending for rule in rules.values()):
         raise SettingsError("meeting_settings_mismatch")
     for sid, rule in rules.items():
         record = records[sid]
-        if SeriesRule.decode(record["rule"]) != rule or rule.meeting is not None:
+        if SeriesRule.decode(record["rule"]) != rule:
+            raise SettingsError("meeting_settings_mismatch")
+        if rule.setup_pending:
+            if not rule.meeting or rule != SeriesRule.deferred(rule.meeting.uid_hash) or record["delivery"] is not None:
+                raise SettingsError("meeting_settings_mismatch")
+            continue  # 未選出の保留には、選出中の回の送信記録を付けない。
+        if rule.meeting is not None:
             raise SettingsError("meeting_settings_mismatch")
         if rule.options.public:
             if (rule.options.discord or record["delivery"] is not None or rule.binding_pending

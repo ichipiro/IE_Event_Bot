@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.15.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.2...v0.15.0) (2027-01-01)
+
+
+### Features
+
+* **migration:** 未選出の旧定例会だけを保留して既存予定を引き継ぐ ([ef1fefe](https://github.com/ichipiro/IE_Event_Bot/commit/ef1fefe53f29f4632faafada29af39029405095a))
+* **migration:** 未選出の旧定例会だけを保留して既存予定を引き継ぐ ([4cce582](https://github.com/ichipiro/IE_Event_Bot/commit/4cce5823b325b8508838c0849509cc0f879d9143))
+* **migration:** 未選出の旧定例会だけを保留して既存予定を引き継ぐ ([#168](https://github.com/ichipiro/IE_Event_Bot/issues/168)) ([ef1fefe](https://github.com/ichipiro/IE_Event_Bot/commit/ef1fefe53f29f4632faafada29af39029405095a))
+
 ## [0.14.2](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.1...v0.14.2) (2026-12-31)
 
 

@@ -50,6 +50,9 @@ pip-wheel-metadata/
 # Local generated artifacts
 artifacts/
 
+# エージェント作業指示は開発リポジトリで管理する
+/AGENTS.md
+
 # ローカルの作業履歴・認証メモ
 /docs/work/
 

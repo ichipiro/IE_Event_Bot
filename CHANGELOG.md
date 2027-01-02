@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.15.0...v0.15.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **migration:** 旧定例会の引き継ぎで記録済みの非選出回の取消を許容する ([90b2265](https://github.com/ichipiro/IE_Event_Bot/commit/90b2265b7612df031dfa53cb41b45c3ca87811f3))
+* **migration:** 旧定例会の引き継ぎで記録済みの非選出回の取消を許容する ([#172](https://github.com/ichipiro/IE_Event_Bot/issues/172)) ([6d2e89b](https://github.com/ichipiro/IE_Event_Bot/commit/6d2e89b053f66d056dcb11b95ff9d48289486260))
+
 ## [0.15.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.14.2...v0.15.0) (2027-01-01)
 
 

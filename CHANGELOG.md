@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.0](https://github.com/ichipiro/IE_Event_Bot/compare/v0.15.1...v0.16.0) (2027-01-02)
+
+
+### Features
+
+* **migration:** 旧定例会の停止前照合を版別プレビューに分離 ([ad72575](https://github.com/ichipiro/IE_Event_Bot/commit/ad725754050c3fad8d158472ec0f2e2aa3d8fd03))
+* **migration:** 旧定例会の停止前照合を版別プレビューに分離 ([#176](https://github.com/ichipiro/IE_Event_Bot/issues/176)) ([e113982](https://github.com/ichipiro/IE_Event_Bot/commit/e113982d7710a563dd6dcb522126fbe6ea3971b2))
+
 ## [0.15.1](https://github.com/ichipiro/IE_Event_Bot/compare/v0.15.0...v0.15.1) (2027-01-02)
 
 

@@ -453,6 +453,15 @@ Node の契約テストも行う場合は、別の新しい checkout で `ci` �
 - 全系列が `GOOGLE_APPLY_MAX_EVENTS_PER_RUN` 以内であること、同期ロックの有効時間とリクエスト上限内で全件照合できることを確認する。内部対応表の過去ページも通知印の読み取り対象。実際の Cron、watch の期限、Webhook の滞留、各 DB の共有範囲、専用先の閲覧・投稿・履歴参照・リアクション権限を確認する。移行中は予定や元投稿の編集、別経路の書き込みを避ける。
 - 未送信の前日通知窓をまたがず、窓の開始まで10分を超える余裕を取る。デプロイ・切り戻しは[本番承認手順](#本番承認手順)、Discord 登録・設定保存やデータ修復はそれぞれの承認後に行う。
 
+#### 旧3系列の停止前照合専用版
+
+通常系列の Discord 予定が取り下げ済みで、旧定例会の選出中・個別保留が各1系列、snapshot が旧専用先の1件だけの場合に限る。通常の `src/entry.py` に照合ルートはない。**照合専用版を通常通信に配信しない。** 版のアップロードと、既存 Secret による外部照合・専用 DO への書き込みは別々に事前承認を受ける。
+
+1. 旧版の Git オブジェクトがある検査環境で `tools.diagnose_legacy_meetings._install_offline_runtime()` を呼び、`tools.legacy_meeting_reader.load_scope()` と `read_ledger()` 2回の結果を使う。過去に確認した対象と一致しなければ中止。`tools.meeting_preflight_review.prepare_review(env, before, after, webhook)` に正式設定の `GCAL_WEBHOOK_URL` を渡す。戻り値は追加変数と単発の `observe` 関数。台帳・変数・認可値を端末やログに出さない。
+2. 承認済みの正式版の専用 checkout で `main` を `src/meeting_preflight_entry.py`、`version_metadata.binding` を `MEETING_PREFLIGHT_VERSION` とする。追加変数は旧専用先と `MEETING_PREFLIGHT_PIN`、`MEETING_PREFLIGHT_EXPIRES_AT`、`MEETING_PREFLIGHT_AUTH_SHA256`。移行変数は設定しない。既存 Secret、KV・DO と通常通信の配信先を維持し、版別プレビューが有効な場合のみ `versions upload` する。トリガーや公開設定を変更しない。
+3. 版の設定・注記・配信元を再照合し、準備から600秒以内に同じプロセスで `observe(version_id)` に完全な版 ID を渡す。版別 URL の `POST /admin/meeting-preflight` のみ。専用名の `SyncCoordinator` に900秒のロックを取得し、成否にかかわらず解放しない。期限後もロックの保存レコードは残り得る。失敗・応答不明時に再送しない。
+4. `True` は Google 閲覧認可での親・差分・再選出、Discord の予定・投稿・専用先権限、Notion のページ・DB 検索と対象 KV の前後比較を通過したことだけを示す。KV は強整合なスナップショットではない。Notion の共有相手・継承権限と Webhook 滞留は別途確認が必要で、`migration_ready` は常に `false`。通常版・停止版に照合用の入口・バインディング・追加認可変数を残さない。
+
 #### Google 差分に取消が残る場合
 
 旧設定を引き継ぐ場合だけ、選出中の旧定例会の**別の開催回**の取消を許容する。更新日時が保存済みカーソルの2分前からカーソルまで（両端を含む）で、親 ID・iCalUID が一致し、取消を含む系列差分全体の指紋が台帳と一致することが必要。全系列を再選出し、選出回・内容・日程も照合する。

@@ -8,7 +8,7 @@ import pytest
 
 import meeting_migration
 from event_settings import EventOptions, settings_scope
-from google_recurring import RECURRING_STATE_KEY
+from google_recurring import RECURRING_STATE_KEY, _changes_hash
 from meeting_migration_check import digest
 from tests import test_meeting_migration as migration
 from tests.test_google_recurring_end_to_end import CALENDAR_PATH, response
@@ -45,6 +45,82 @@ def _check(s):
     assert not any(value in str(body) for value in (_IDLE, _UID, _DID, "定例会"))
     assert (migration._observed(s), _rules(s)) == before
     return body["digest"]
+
+
+def _record_delta(s, *events, sid=_SERIES):
+    s.worker.env.STATE_KV.data["sync:updated_min"] = "2099-04-10T12:00:00Z"
+    s.google_changes = list(events)
+    migration._change_json(s, RECURRING_STATE_KEY, lambda obj: obj["series"][sid].update(
+        change_hash=_changes_hash(s.google_changes)))
+
+
+def _cancellation(s):
+    return {"id": "past", "status": "cancelled", "recurringEventId": _SERIES,
+            "iCalUID": s.instances["first"]["iCalUID"], "updated": "2099-04-10T11:58:00Z"}
+
+
+@pytest.mark.parametrize("updated", ["2099-04-10T11:58:00Z", "2099-04-10T12:00:00Z"])
+def test_recorded_nonselected_cancellation_survives_handover(deferred, updated):
+    s, _ = deferred
+    _record_delta(s, s.instances["first"], {**_cancellation(s), "updated": updated})
+    before = migration._observed(s)
+    assert s.resume(_check(s)).status == 200
+    s.run_manual()
+    assert s.phase() == "running" and s.resume(_check(s), migration._COMPLETE).status == 200
+    assert migration._observed(s)[1:-1] == before[1:-1]
+    assert _rules(s)[_SERIES].discord_id == _DID and _rules(s)[_IDLE].setup_pending
+    assert all(method == "GET" or url.endswith("/query") for method, url in s.calls)
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "first"}, {"id": "public"}, {"id": "course"}, {"recurrence": []}, {"iCalUID": "wrong"},
+    {"updated": "2099-04-10T11:57:59Z"}, {"updated": "2099-04-10T12:00:01Z"},
+    {"extendedProperties": {"private": {"ie_origin": "discord", "ie_discord_event_id": "123"}}},
+])
+def test_matching_hash_alone_does_not_allow_cancellation(deferred, change):
+    s, _ = deferred
+    _record_delta(s, {**_cancellation(s), **change})
+    before = migration._observed(s)
+    assert migration._request(s.worker, migration._CHECK).status == 409 and s.phase() == "hold"
+    assert migration._observed(s) == before and not s.worker.env.STATE_KV.put_calls
+
+
+@pytest.mark.parametrize("sid", ["course", _IDLE])
+def test_recorded_cancellation_rejected_for_other_series(deferred, sid):
+    s, _ = deferred
+    uid = _UID if sid == _IDLE else s.instances["public"]["iCalUID"]
+    _record_delta(s, {**_cancellation(s), "recurringEventId": sid, "iCalUID": uid}, sid=sid)
+    before = migration._observed(s)
+    assert migration._request(s.worker, migration._CHECK).status == 409 and s.phase() == "hold"
+    assert migration._observed(s) == before
+
+
+def test_recorded_cancellation_rejected_in_reset_preview(monkeypatch):
+    s = ResetScenario(monkeypatch)
+    _record_delta(s, _cancellation(s))
+    before = migration._observed(s)
+    assert migration._request(s.worker, _PREVIEW).status == 409 and s.phase() == "hold"
+    assert migration._observed(s) == before and not s.deletes
+
+
+@pytest.mark.parametrize("stage", ["check", "resume", "first", "complete"])
+def test_changed_cancellation_stops_before_writes(deferred, stage):
+    s, _ = deferred
+    _record_delta(s, _cancellation(s))
+    if stage in ("first", "complete"):
+        assert s.resume(_check(s)).status == 200
+    if stage == "complete":
+        s.run_manual()
+    approval = _check(s) if stage in ("resume", "complete") else None
+    s.google_changes[0]["etag"] = '"new"'
+    before = migration._observed(s), _rules(s)
+    if stage == "first":
+        assert s.manual()[0] == 503 and s.phase() == "ready"
+    elif stage == "check":
+        assert migration._request(s.worker, migration._CHECK).status == 409
+    else:
+        assert s.resume(approval, migration._RESUME if stage == "resume" else migration._COMPLETE).status == 409
+    assert (migration._observed(s), _rules(s)) == before
 
 
 def _returning(s):

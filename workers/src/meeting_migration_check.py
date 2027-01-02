@@ -15,7 +15,7 @@ from discord_notion_sync import (
 from discord_retry_state import split_snapshot
 from event_settings import EventOptions, MeetingDelivery, SeriesRule, selected_binding, settings_scope
 from google_auth import GoogleInspection, request_google_inspection
-from google_calendar_sync import ended_series_evidence
+from google_calendar_sync import DELTA_OVERLAP, ended_series_evidence
 from google_event_content import google_content_hash
 from google_recurring import RECURRING_STATE_KEY, check_ended_changes, prepare_recurring_state
 from google_schedule_update import google_schedule, read_google_schedule_event, requested_schedule
@@ -291,13 +291,30 @@ def verify_google(event: dict | None, sid: str, entry: dict) -> None:
         raise MigrationBlocked("meeting_google_mismatch")
 
 
-def _check_raw_delta(events: list[dict], previous: dict, current: dict) -> None:
+def _legacy_options(channel: str) -> EventOptions:
+    return EventOptions(public=False, creation_channel=channel, reminder_channel=channel)
+
+
+def _check_raw_delta(
+    events: list[dict], previous: dict, current: dict, *, meetings: set[str], cursor: datetime | None,
+) -> None:
     seen = set()
+    selected = {row["selected_id"] for row in previous.values()} | {row["selected_id"] for row in current.values()}
     for event in events:
         gid = event.get("id")
         updated = google._parse_rfc3339(event.get("updated"))
-        if (not isinstance(gid, str) or not gid.strip() or gid in seen or not updated or updated.tzinfo is None
-                or event.get("status") != "confirmed"):
+        if not isinstance(gid, str) or not gid.strip() or gid in seen or not updated or updated.tzinfo is None:
+            raise MigrationBlocked("meeting_delta_invalid")
+        if event.get("status") == "cancelled":
+            # 取消も下のUID・系列差分の照合に含める。今回進む予定のカーソルは根拠にしない。
+            sid = event.get("recurringEventId")
+            if (not isinstance(sid, str) or sid not in meetings or sid not in previous
+                    or "recurrence" in event or gid in previous or gid in selected
+                    or not previous[sid]["selected_id"] or not previous[sid].get("change_hash")
+                    or google._google_origin_discord_event_id(event)
+                    or cursor is None or cursor.tzinfo is None or not cursor - DELTA_OVERLAP <= updated <= cursor):
+                raise MigrationBlocked("meeting_delta_invalid")
+        elif event.get("status") != "confirmed":
             raise MigrationBlocked("meeting_delta_invalid")
         seen.add(gid)
         if "recurringEventId" not in event and "recurrence" not in event:
@@ -308,7 +325,7 @@ def _check_raw_delta(events: list[dict], previous: dict, current: dict) -> None:
         if gid == previous[sid]["selected_id"]:
             verify_google(event, sid, previous[sid])
         elif current[sid].get("change_hash") != previous[sid].get("change_hash"):
-            # 選出回に現れない親・別の回は旧版でも同じ差分を処理した場合に限る。
+            # 再選出時に親・例外回をまとめて再計算した指紋。外部への反映完了は示さない。
             raise MigrationBlocked("meeting_delta_changed")
 
 
@@ -334,12 +351,20 @@ def check_origin(event: dict, series: dict, rules: dict[str, SeriesRule]) -> Non
 async def check_batch(
     state, result: dict, ended: dict[str, tuple[str, str]], *, waiting: dict[str, SeriesRule] | None = None,
 ) -> list[dict]:
-    """選出回以外で除外できるのは、同じ同期先に同じ版を反映済みの単発だけ。"""
+    """再選出前の差分を照合し、引き継ぐ選出回だけを返す。"""
     previous = (await state.get_json(RECURRING_STATE_KEY))["series"]
     current = (result.get("recurring_state") or {}).get("series", {})
     if not result.get("ok") or not result.get("next_updated_min") or current.keys() != previous.keys():
         raise MigrationBlocked("meeting_selection_changed")
-    _check_raw_delta(result["raw_items"], previous, current)
+    rules = await state.get_series_rules()
+    # 削除を伴う初期化や設定待ちには、旧定例会の引き継ぎ用の例外を適用しない。
+    meetings: set[str] = set()
+    cursor = None
+    if waiting is None and any(event.get("status") == "cancelled" for event in result["raw_items"]):
+        expected = _legacy_options(state.env.REGULAR_MEETING_CHANNEL_ID)
+        meetings = {sid for sid, rule in rules.items() if not rule.setup_pending and rule.options == expected}
+        cursor = google._parse_rfc3339(await state.get_sync_updated_min())
+    _check_raw_delta(result["raw_items"], previous, current, meetings=meetings, cursor=cursor)
     for sid, (proof, title) in ended.items():
         entry = current[sid]
         if (entry["selected_id"] or entry["ical_uid"] != previous[sid]["ical_uid"]
@@ -352,7 +377,6 @@ async def check_batch(
         state.env, recurring=True, track_notion_schedule=google._env_bool(state.env, "NOTION_SCHEDULE_REQUESTS_ENABLED", False),
     )
     applied = google._read_applied(await state.get_json("sync:google_applied"), scope)
-    rules = await state.get_series_rules()
     idle = set()
     for sid, rule in rules.items():
         if not rule.setup_pending:
@@ -554,7 +578,7 @@ async def inspect_legacy(
             raise MigrationBlocked("meeting_sync_pending")
     cache = await state.get_json("reminder_cache", {})
     channel = env.REGULAR_MEETING_CHANNEL_ID
-    expected = EventOptions(public=False, creation_channel=channel, reminder_channel=channel)
+    expected = _legacy_options(channel)
     if not channel or channel in (env.EVENT_CREATE_CHANNEL_ID, env.REMINDER_CHANNEL_ID):
         raise MigrationBlocked("meeting_channel_invalid")
     selected = {}
